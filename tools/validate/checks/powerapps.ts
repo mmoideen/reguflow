@@ -660,6 +660,12 @@ function checkEscalationTiers(ctx: RepoContext, out: Collector, app: SourceFile)
   }
 }
 
+/** `nfScorecardRefreshMs` states the contract's refresh cadence in milliseconds. */
+function refreshMs(ctx: RepoContext): number {
+  const seconds = ctx.contract.performanceTargets['galleryRefreshSeconds'];
+  return seconds === undefined ? Number.NaN : seconds * 1000;
+}
+
 function checkNamedConstants(ctx: RepoContext, out: Collector, app: SourceFile): void {
   const where: FindingDetail = { file: app.path, location: 'App.Formulas' };
   const constants: [string, number][] = [
@@ -668,6 +674,8 @@ function checkNamedConstants(ctx: RepoContext, out: Collector, app: SourceFile):
     ['nfTopOverdueCount', ctx.contract.readinessScoring.topOverdueCount],
     ['nfCriticalReadinessBelowPercent', ctx.contract.readinessScoring.criticalPathAlert.moduleReadinessBelowPercent],
     ['nfCriticalDaysToTargetBelow', ctx.contract.readinessScoring.criticalPathAlert.daysToSubmissionTargetBelow],
+    ['nfDueSoonMaxDays', ctx.contract.dueDateBands.dueSoonMaxDays ?? Number.NaN],
+    ['nfScorecardRefreshMs', refreshMs(ctx)],
   ];
   for (const [name, expected] of constants) {
     if (!Number.isFinite(expected)) continue;
