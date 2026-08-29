@@ -31,6 +31,8 @@ const AUDIT_FLOW_FILE = 'src/flows/AuditLogger.flow.json';
 const REMINDER_FLOW_FILE = 'src/flows/DailyReminder.flow.json';
 const MONITOR_FLOW_FILE = 'src/flows/FlowHealthMonitor.flow.json';
 const ENGINE_TYPES_FILE = 'engine/src/types.ts';
+/** The DailyReminder action that turns overdue hours into a contract tier. */
+const TIER_ACTION = 'Compute_escalation_tier';
 
 /**
  * V-3. The flows this system is made of, by name.
@@ -134,6 +136,72 @@ export function run(ctx: RepoContext, out: Collector): void {
   checkAuditedFields(ctx, out);
   checkApprovalWriteOrder(ctx, out);
   checkHeartbeat(ctx, out);
+  checkEscalationThresholds(ctx, out);
+}
+
+/**
+ * `escalation.tiers[].overdueHoursAtLeast`, in the flow that actually escalates.
+ *
+ * The canvas app's tier table and the prototype's are both pinned, so changing a
+ * threshold in the contract failed those two checks - while DailyReminder, the
+ * only artifact that decides when a director or a manager is really notified,
+ * carried the old hours as literals in `Compute_escalation_tier` and reported
+ * nothing. An unrecognisable expression is an error rather than a skip: a check
+ * that switches itself off when the formula is rewritten pins nothing.
+ */
+function checkEscalationThresholds(ctx: RepoContext, out: Collector): void {
+  const tiers = [...ctx.contract.escalation.tiers].sort((a, b) => a.overdueHoursAtLeast - b.overdueHoursAtLeast);
+  if (tiers.length === 0) return;
+  const where: FindingDetail = { file: REMINDER_FLOW_FILE, location: `actions.${TIER_ACTION}` };
+  const expected = tiers.map((tier) => ({ level: tier.level, hours: tier.overdueHoursAtLeast }));
+
+  if (!ctx.exists(REMINDER_FLOW_FILE)) return; // checkExpectedFlowSet reports the missing flow.
+  let flow: Record<string, unknown>;
+  try {
+    flow = ctx.readJson<Record<string, unknown>>(REMINDER_FLOW_FILE);
+  } catch {
+    return; // checkFlow reports the parse failure.
+  }
+  const properties = record(flow['properties']) ?? flow;
+  const definition = record(properties['definition']);
+  const action = collectActions(record(definition?.['actions']) ?? {}, 'actions').find((candidate) => candidate.name === TIER_ACTION);
+  if (action === undefined) {
+    out.error('flows.escalationTiers.actionMissing', `DailyReminder has no "${TIER_ACTION}" action, so the escalation tier it sends on is computed somewhere this validator cannot compare with the contract.`, {
+      ...where,
+      expected: `an action named ${TIER_ACTION}`,
+      actual: '(absent)',
+    });
+    return;
+  }
+
+  const expression = typeof action.node['inputs'] === 'string' ? action.node['inputs'] : '';
+  const actual: { level: number; hours: number }[] = [];
+  for (const match of expression.matchAll(/greaterOrEquals\(\s*outputs\('[^']*'\)\s*,\s*(\d+)\s*\)\s*,\s*(\d+)/g)) {
+    actual.push({ level: Number(match[2]), hours: Number(match[1]) });
+  }
+  // The innermost `else` of the nested if() is the tier an item that is overdue
+  // by less than every threshold still gets - the contract's lowest tier.
+  const fallback = /,\s*(\d+)\s*\)+\s*$/.exec(expression.trim())?.[1];
+  if (actual.length === 0 || fallback === undefined) {
+    out.error('flows.escalationTiers.unreadable', `"${TIER_ACTION}" is not the nested greaterOrEquals(...) if() this check knows how to read, so the thresholds it escalates on are no longer compared with escalation.tiers. Update the parser in tools/validate/checks/flows.ts rather than leaving the tiers unpinned.`, {
+      ...where,
+      expected: 'if(greaterOrEquals(outputs(...), <hours>), <level>, ...)',
+      actual: expression || '(inputs is not an expression string)',
+    });
+    return;
+  }
+  actual.push({ level: Number(fallback), hours: 0 });
+  actual.sort((a, b) => a.hours - b.hours);
+
+  if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+    out.error('flows.escalationTiers.mismatch', 'The escalation thresholds DailyReminder sends on do not match the contract, so the flow escalates at a different number of overdue hours from every other artifact.', {
+      ...where,
+      expected: JSON.stringify(expected),
+      actual: JSON.stringify(actual),
+    });
+    return;
+  }
+  out.note(`escalation tiers: ${expected.map((tier) => `L${tier.level}@${tier.hours}h`).join(', ')} pinned in DailyReminder.`);
 }
 
 /**
