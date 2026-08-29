@@ -1,0 +1,381 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# Least privilege: nothing in this workflow writes to the repository, publishes
+# a package, or comments on a pull request. Any job that ever needs more should
+# raise its own `permissions:` block rather than widening this one.
+permissions:
+  contents: read
+
+# A new push to the same ref makes the in-flight run obsolete. Cancelling it
+# frees the runner and stops a stale red/green result arriving after a fresh one.
+# Only `github.workflow` and `github.ref` are interpolated anywhere in this
+# file; no attacker-controlled event field is ever expanded into a `run:` block.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Exact versions for everything installed at run time. A floating `ajv@8` means
+# the gate that validates the Teams manifest can change behaviour on a day
+# nobody touched this repository, and the first anyone knows is a red build with
+# no diff to explain it.
+env:
+  AJV_VERSION: '8.17.1'
+  AJV_DRAFT_04_VERSION: '1.0.0'
+  AJV_FORMATS_VERSION: '3.0.1'
+  PSSCRIPTANALYZER_VERSION: '1.23.0'
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # The TypeScript gate: types, the engine test suite, and the cross-artifact
+  # validator that proves every Power Platform artifact still agrees with
+  # contracts/reguflow.contract.json.
+  # ---------------------------------------------------------------------------
+  verify:
+    name: Types, tests and cross-artifact validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Audit dependencies
+        # Production dependencies are zero and dev dependencies are few, so a
+        # high or critical advisory here is both rare and worth stopping for.
+        run: npm audit --audit-level=high
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Unit tests
+        run: npm test -- --reporter=json --outputFile=test-report.json --reporter=default
+
+      - name: Test-count floor
+        # vitest exits 0 on a suite that has silently shrunk: delete a test file
+        # and everything that remains still passes. The committed baseline turns
+        # "we lost forty assertions" from a green build into a red one.
+        env:
+          FLOOR_CHECK: |
+            import json
+            import sys
+
+            with open('tools/validate/test-baseline.json', encoding='utf-8') as handle:
+                baseline = json.load(handle)
+            with open('test-report.json', encoding='utf-8') as handle:
+                report = json.load(handle)
+
+            tests = report.get('numTotalTests', 0)
+            files = len(report.get('testResults', []))
+            floor_tests = baseline['minimumTests']
+            floor_files = baseline['minimumTestFiles']
+
+            print(f'Suite reported {tests} test(s) across {files} file(s); '
+                  f'baseline requires >= {floor_tests} across >= {floor_files}.')
+
+            failed = False
+            if files < floor_files:
+                print(f'::error file=tools/validate/test-baseline.json::Test FILE count fell from '
+                      f'{floor_files} to {files}. A whole test file stopped running.')
+                failed = True
+            if tests < floor_tests:
+                print(f'::error file=tools/validate/test-baseline.json::Test count fell from '
+                      f'{floor_tests} to {tests}. Raise the baseline only when the suite grows; '
+                      f'lowering it is a decision to stop testing something.')
+                failed = True
+            sys.exit(1 if failed else 0)
+        run: python3 -c "$FLOOR_CHECK"
+
+      - name: Cross-artifact validation
+        run: npm run validate
+
+      - name: Machine-readable validation report
+        # Runs even when validation failed, so the artifact is available for
+        # triage on exactly the runs where somebody needs it.
+        #
+        # `npm run validate -- --json > file` prepended npm's own two-line banner
+        # to the JSON, so every report this step has ever produced failed to
+        # parse at line 2 - and `|| true` plus `if-no-files-found: warn` meant
+        # nobody found out. tsx is invoked directly so nothing but the validator
+        # writes to stdout, and the result is parsed here rather than assumed.
+        if: always()
+        run: |
+          npx --no-install tsx tools/validate/index.ts --json > validation-report.json || true
+          python3 -c "import json; json.load(open('validation-report.json')); print('validation-report.json is valid JSON')"
+
+      - name: Upload validation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: validation-report
+          path: validation-report.json
+          # `warn` let a missing report pass unnoticed, which is the same failure
+          # mode as the corrupt one it replaced.
+          if-no-files-found: error
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # PowerShell deployment scripts. These never run in CI - they talk to a real
+  # tenant - so the only things CI can prove are that they parse and that they
+  # clear a static analysis bar.
+  # ---------------------------------------------------------------------------
+  powershell:
+    name: PowerShell parse and lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Parse every .ps1 and .psm1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $separator = [IO.Path]::DirectorySeparatorChar
+          $files = Get-ChildItem -Path . -Recurse -File -Include *.ps1, *.psm1 |
+            Where-Object { $_.FullName -notmatch [regex]::Escape("${separator}node_modules${separator}") }
+
+          # A glob that stops matching is not a clean run. This repository ships
+          # six deployment scripts; finding none means they were moved, renamed
+          # or deleted, and every assertion below silently stopped being made.
+          $expected = 6
+          if ($files.Count -lt $expected) {
+            Write-Host "::error::Expected at least $expected PowerShell files, found $($files.Count). A glob that stops matching must fail, not pass quietly."
+            exit 1
+          }
+
+          $failed = 0
+          foreach ($file in $files) {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors -and $errors.Count -gt 0) {
+              $failed++
+              foreach ($parseError in $errors) {
+                $line = $parseError.Extent.StartLineNumber
+                $column = $parseError.Extent.StartColumnNumber
+                Write-Host "::error file=$($file.FullName),line=$line,col=$column::$($parseError.Message)"
+              }
+            } else {
+              Write-Host "  ok  $($file.FullName)"
+            }
+          }
+
+          Write-Host "Parsed $($files.Count) PowerShell files, $failed with errors."
+          if ($failed -gt 0) { exit 1 }
+
+      - name: Install PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+          Install-Module -Name PSScriptAnalyzer -RequiredVersion $env:PSSCRIPTANALYZER_VERSION -Scope CurrentUser -Force
+          Import-Module PSScriptAnalyzer -RequiredVersion $env:PSSCRIPTANALYZER_VERSION
+          Write-Host "PSScriptAnalyzer $((Get-Module PSScriptAnalyzer).Version)"
+
+      - name: PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          # Errors fail the build. Warnings are reported as GitHub annotations
+          # and are deliberately non-fatal: the warning set includes stylistic
+          # rules a deployment script can reasonably decline to follow.
+          $settings = @{
+            IncludeDefaultRules = $true
+            Severity            = @('Error', 'Warning')
+            ExcludeRules        = @(
+              # Deployment scripts print progress for a human watching a
+              # console; their output is not a pipeline object anybody consumes.
+              'PSAvoidUsingWriteHost',
+              # ReguFlow.Common exports Confirm-ReguFlowPrerequisites and
+              # Test-ReguFlowListExists. Both read correctly as English and
+              # renaming them for a linter would make the API worse.
+              'PSUseSingularNouns'
+            )
+          }
+
+          $results = Invoke-ScriptAnalyzer -Path . -Recurse -Settings $settings |
+            Where-Object { $_.ScriptPath -notmatch 'node_modules' }
+
+          foreach ($result in $results) {
+            $level = if ($result.Severity -eq 'Error') { 'error' } else { 'warning' }
+            Write-Host "::${level} file=$($result.ScriptPath),line=$($result.Line)::$($result.RuleName): $($result.Message)"
+          }
+
+          $errors = @($results | Where-Object { $_.Severity -eq 'Error' })
+          $warnings = @($results | Where-Object { $_.Severity -eq 'Warning' })
+          Write-Host "PSScriptAnalyzer: $($errors.Count) error(s), $($warnings.Count) warning(s)."
+          if ($errors.Count -gt 0) { exit 1 }
+
+  # ---------------------------------------------------------------------------
+  # Schema conformance for the artifacts whose shape Microsoft, not this repo,
+  # defines: the Teams app manifest, the PnP provisioning template and the
+  # adaptive cards.
+  #
+  # The manifest gate is HERMETIC. It used to fetch the published schema at run
+  # time and, on any network failure, degrade to "does the file have these eight
+  # keys" and exit 0 - which is also exactly what a runner with no egress looks
+  # like, so the gate could pass having never seen a schema. The schema is now
+  # committed under tools/validate/schemas/ and the fetch is gone.
+  # ---------------------------------------------------------------------------
+  schema:
+    name: Manifest, template and card schemas
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      # The scripts below are passed through the environment rather than written
+      # inline in `run:`, so no value is ever spliced into a shell command line.
+      - name: Validate the Teams manifest against the vendored JSON schema
+        env:
+          MANIFEST_CHECK: |
+            import { existsSync, readFileSync } from 'node:fs';
+            import addFormats from 'ajv-formats';
+
+            const manifestPath = 'src/teams/manifest.json';
+            const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+
+            const version = manifest.manifestVersion;
+            if (typeof version !== 'string') {
+              console.log(`::error file=${manifestPath}::The manifest declares no manifestVersion.`);
+              process.exit(1);
+            }
+
+            const schemaPath = `tools/validate/schemas/teams-manifest-v${version}.schema.json`;
+            if (!existsSync(schemaPath)) {
+              console.log(`::error file=${manifestPath}::No vendored schema for manifestVersion ${version}. Commit ${schemaPath} (see tools/validate/schemas/README.md) rather than fetching one at run time - a gate that depends on somebody else's uptime is a gate that passes when their host is down.`);
+              process.exit(1);
+            }
+            const schema = JSON.parse(readFileSync(schemaPath, 'utf8'));
+            console.log(`Validating ${manifestPath} (manifestVersion ${version}) against ${schemaPath}`);
+
+            // The Teams manifest schema is JSON Schema draft-04, which Ajv 8
+            // only understands through the ajv-draft-04 entry point. The
+            // constructor is picked from the schema itself so a future manifest
+            // version published against a newer draft keeps working.
+            const draft = typeof schema.$schema === 'string' ? schema.$schema : '';
+            const Ajv = draft.includes('draft-04')
+              ? (await import('ajv-draft-04')).default
+              : (await import('ajv')).default;
+            console.log(`Using ${draft.includes('draft-04') ? 'ajv-draft-04' : 'ajv'} (schema draft: ${draft || 'unspecified'})`);
+
+            const ajv = new Ajv({ allErrors: true, strict: false });
+            addFormats(ajv);
+            const validate = ajv.compile(schema);
+            if (validate(manifest)) {
+              console.log('Teams manifest is valid against the vendored schema.');
+              process.exit(0);
+            }
+            for (const error of validate.errors ?? []) {
+              const where = error.instancePath || '/';
+              const detail = Object.entries(error.params ?? {})
+                .map(([key, value]) => `${key}=${JSON.stringify(value)}`)
+                .join(' ');
+              console.log(`::error file=${manifestPath}::${where} ${error.message}${detail ? ` (${detail})` : ''}`);
+            }
+            console.log(`Teams manifest failed schema validation with ${(validate.errors ?? []).length} error(s).`);
+            process.exit(1);
+        run: |
+          npm install --no-save --no-audit --no-fund \
+            "ajv@$AJV_VERSION" "ajv-draft-04@$AJV_DRAFT_04_VERSION" "ajv-formats@$AJV_FORMATS_VERSION"
+          node --input-type=module -e "$MANIFEST_CHECK"
+
+      - name: Validate the provisioning template is well-formed XML
+        env:
+          XML_CHECK: |
+            import sys
+            import xml.etree.ElementTree as ET
+
+            path = 'infra/sharepoint/templates/reguflow-provisioning.xml'
+            try:
+                tree = ET.parse(path)
+            except ET.ParseError as error:
+                print(f'::error file={path}::{error}')
+                sys.exit(1)
+
+            root = tree.getroot()
+            expected = '{http://schemas.dev.office.com/PnP/2022/09/ProvisioningSchema}Provisioning'
+            if root.tag != expected:
+                print(f'::error file={path}::Root element is {root.tag}, expected {expected}')
+                sys.exit(1)
+            print(f'{path} is well-formed and uses the PnP 2022-09 provisioning schema.')
+        run: python3 -c "$XML_CHECK"
+
+      - name: Validate every adaptive card parses
+        env:
+          CARD_CHECK: |
+            import glob
+            import json
+            import sys
+
+            # The expected set, by name. Globbing and iterating whatever turns up
+            # meant deleting a card produced a warning and exit 0: the loop ran
+            # three times instead of four and everything it printed was true.
+            EXPECTED = {
+                'escalation-card.json',
+                'module-celebration-card.json',
+                'reminder-card.json',
+                'review-request-card.json',
+            }
+
+            failed = 0
+            cards = sorted(glob.glob('src/flows/adaptive-cards/*.json'))
+            present = {path.rsplit('/', 1)[-1] for path in cards}
+
+            for missing in sorted(EXPECTED - present):
+                print(f'::error file=src/flows/adaptive-cards/{missing}::Adaptive card is missing. '
+                      f'A glob that stops matching must fail, not pass quietly.')
+                failed += 1
+
+            for path in cards:
+                try:
+                    with open(path, encoding='utf-8') as handle:
+                        card = json.load(handle)
+                except json.JSONDecodeError as error:
+                    print(f'::error file={path}::{error}')
+                    failed += 1
+                    continue
+
+                card_type = card.get('type')
+                if card_type != 'AdaptiveCard':
+                    print(f'::error file={path}::type is {card_type!r}, expected "AdaptiveCard"')
+                    failed += 1
+                if not isinstance(card.get('body'), list):
+                    print(f'::error file={path}::body must be an array')
+                    failed += 1
+
+                version = card.get('version')
+                try:
+                    if float(version) > 1.5:
+                        print(f'::error file={path}::version {version} is higher than Microsoft Teams supports (1.5)')
+                        failed += 1
+                except (TypeError, ValueError):
+                    print(f'::error file={path}::version {version!r} is not a parseable schema version')
+                    failed += 1
+
+                print(f'  ok  {path} (v{version})')
+
+            print(f'Checked {len(cards)} adaptive cards against {len(EXPECTED)} expected, {failed} problem(s).')
+            sys.exit(1 if failed else 0)
+        run: python3 -c "$CARD_CHECK"

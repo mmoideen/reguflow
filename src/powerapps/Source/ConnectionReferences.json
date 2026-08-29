@@ -1,0 +1,56 @@
+{
+  "$comment": [
+    "Connection references for the ReguFlow canvas app.",
+    "Keys are logical names. The connection id under each connectionRef is an environment-specific",
+    "GUID that is created when the app is imported and the maker consents to each connection, so it",
+    "is written as a ${...} binding rather than a literal. See src/powerapps/README.md,",
+    "'Binding the data sources', for the substitution step.",
+    "pac canvas pack reads this file as Connections/Connections.json; the README gives the exact copy."
+  ],
+  "ContractVersion": "2.0.0",
+  "sharepointonline": {
+    "connectionRef": {
+      "id": "/providers/microsoft.powerapps/apis/shared_sharepointonline",
+      "connectionId": "${SHAREPOINT_CONNECTION_ID}",
+      "displayName": "SharePoint",
+      "apiTier": "Standard",
+      "isOnPremiseConnection": false,
+      "bypassConsent": false,
+      "dataSources": [
+        "Document Registry",
+        "Review Assignments",
+        "Audit Log",
+        "eCTD Documents"
+      ],
+      "purpose": "CRUD on Document Registry and Review Assignments, read-only on Audit Log, and document links into the eCTD Documents library. The app never writes to Audit Log: contract NFR 8.1 reserves that for the service account that runs the Audit Logger flow."
+    }
+  },
+  "office365users": {
+    "connectionRef": {
+      "id": "/providers/microsoft.powerapps/apis/shared_office365users",
+      "connectionId": "${OFFICE365USERS_CONNECTION_ID}",
+      "displayName": "Office 365 Users",
+      "apiTier": "Standard",
+      "isOnPremiseConnection": false,
+      "bypassConsent": false,
+      "dataSources": [
+        "Office365Users"
+      ],
+      "purpose": "ManagerV2 lookup for the tier 3 escalation preview on the Admin screen (PRD 5.1)."
+    }
+  },
+  "office365groups": {
+    "connectionRef": {
+      "id": "/providers/microsoft.powerapps/apis/shared_office365groups",
+      "connectionId": "${OFFICE365GROUPS_CONNECTION_ID}",
+      "displayName": "Office 365 Groups",
+      "apiTier": "Standard",
+      "isOnPremiseConnection": false,
+      "bypassConsent": false,
+      "dataSources": [
+        "Office365Groups"
+      ],
+      "purpose": "Entra group membership lookup for role resolution (PRD 3.1). This connection is additional to the SharePoint and Office 365 Users pair: canvas apps cannot read group membership through Office 365 Users, and role resolution is a hard requirement. See README for the security-group caveat."
+    }
+  }
+}

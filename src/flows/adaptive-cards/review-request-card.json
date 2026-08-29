@@ -1,0 +1,81 @@
+{
+  "type": "AdaptiveCard",
+  "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+  "version": "1.4",
+  "speak": "A ReguFlow document has been assigned to you for review.",
+  "body": [
+    {
+      "type": "Container",
+      "style": "emphasis",
+      "bleed": true,
+      "items": [
+        {
+          "type": "TextBlock",
+          "text": "Review requested",
+          "weight": "Bolder",
+          "size": "Medium",
+          "wrap": true
+        },
+        {
+          "type": "TextBlock",
+          "text": "ReguFlow document approval",
+          "isSubtle": true,
+          "spacing": "None",
+          "wrap": true
+        }
+      ]
+    },
+    {
+      "type": "TextBlock",
+      "text": "**REG-2026-0001** - Clinical Overview",
+      "size": "Medium",
+      "weight": "Bolder",
+      "wrap": true,
+      "spacing": "Medium"
+    },
+    {
+      "type": "FactSet",
+      "facts": [
+        { "title": "eCTD module", "value": "Module 2" },
+        { "title": "Section", "value": "2.5" },
+        { "title": "Owner", "value": "Jane Doe" },
+        { "title": "Version", "value": "v2.1" },
+        { "title": "Review due", "value": "2026-09-04" },
+        { "title": "Assignment", "value": "RA-2026-0007" }
+      ]
+    },
+    {
+      "type": "TextBlock",
+      "text": "Review instructions",
+      "weight": "Bolder",
+      "spacing": "Medium",
+      "wrap": true
+    },
+    {
+      "type": "TextBlock",
+      "text": "Open the document, confirm the content is complete and consistent with the eCTD section, then respond to the approval request in the Approvals hub or in this chat. Approving moves the document to QC Pending. Rejecting returns it to Rejected and requires comments, which are appended to the document Comments history.",
+      "wrap": true,
+      "isSubtle": true
+    },
+    {
+      "type": "TextBlock",
+      "text": "If you do not respond within 72 hours the request is escalated to the Regulatory Director. The approval stays open and assigned to you.",
+      "wrap": true,
+      "size": "Small",
+      "color": "Warning",
+      "spacing": "Medium"
+    }
+  ],
+  "actions": [
+    {
+      "type": "Action.OpenUrl",
+      "title": "Open document",
+      "url": "https://contoso.sharepoint.com/sites/ReguFlow/eCTDDocuments/REG-2026-0001.docx"
+    },
+    {
+      "type": "Action.OpenUrl",
+      "title": "Open ReguFlow review queue",
+      "url": "https://apps.powerapps.com/play/e/default-contoso/a/reguflow-registry"
+    }
+  ]
+}

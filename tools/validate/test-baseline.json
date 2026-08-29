@@ -1,0 +1,5 @@
+{
+  "$comment": "Floor for the engine test suite, enforced by the 'Test-count floor' step in .github/workflows/ci.yml. It exists because vitest exits 0 on a suite that has silently shrunk: deleting engine/tests/statusMachine.test.ts removes about forty assertions and turns the build GREEN, because everything that is left still passes. Raise these numbers when the suite grows - never lower them to make a build pass. Lowering one is a decision to stop testing something, and it belongs in a commit that says so.",
+  "minimumTestFiles": 11,
+  "minimumTests": 400
+}

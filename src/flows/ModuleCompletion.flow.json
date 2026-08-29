@@ -1,0 +1,724 @@
+{
+  "schemaVersion": "1.0.0.0",
+  "name": "ReguFlow-ModuleCompletion",
+  "properties": {
+    "displayName": "ReguFlow - Module Completion Celebration",
+    "description": "PRD 3.3.3 / 3.2.5. When the last document in an eCTD module reaches a ready status (contract readinessScoring.readyStatuses = Approved, Submitted) this flow posts a celebration adaptive card to the Regulatory Affairs channel. IDEMPOTENCY - two guards, both rebuilt. (1) A version diff on the triggering item, computed inside ONE read of the versions collection: the transition evaluated is the one the TRIGGER fired for, located by its {OData__UIVersionString}, not whatever versions[1] happens to be by the time the run starts. The old code read versions[1] live, so an unrelated edit seconds after the final approval made PreviousStatus 'Approved' and the celebration silently never fired (runtime R-M2). (2) A durable marker row in the SystemState list keyed 'ModuleCompletionPosted|<module>'. It replaces the old marker, which was written into the AUDIT LOG as a fake Action='StatusChange' row - polluting a 7 year FDA submission record with flow bookkeeping - and read back with a filter on the UNINDEXED NewValue column over a 90 day window that would have exceeded the 5000 row list view threshold within months, after which the query would have been refused, the flow would have failed forever with no Catch, and nobody would have been told (runtime R-H5). StateKey is indexed and UNIQUE, so the marker read is a single index-served row for the life of the system and the marker WRITE is itself the lock: it is created BEFORE the post, and a concurrent second run's create is rejected by the unique index instead of double-posting (runtime R-M2). If the post then fails, the marker is deleted again so a retry can still celebrate. The 90 day expiry is gone, so DEVIATION D-11's 'posts once' is now literally true rather than 'posts once per 90 days'. Trigger concurrency is pinned to 1 for the same reason; unlike the approval flow, no run of this flow ever waits on a human, so serialising it costs nothing.",
+    "state": "Started",
+    "connectionReferences": {
+      "shared_sharepointonline": {
+        "connectionName": "shared-sharepointonl-reguflow-sharepoint",
+        "source": "Embedded",
+        "id": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+        "tier": "NotSpecified"
+      },
+      "shared_teams": {
+        "connectionName": "shared-teams-reguflow-teams",
+        "source": "Embedded",
+        "id": "/providers/Microsoft.PowerApps/apis/shared_teams",
+        "tier": "NotSpecified"
+      },
+      "shared_office365": {
+        "connectionName": "shared-office365-reguflow-outlook",
+        "source": "Embedded",
+        "id": "/providers/Microsoft.PowerApps/apis/shared_office365",
+        "tier": "NotSpecified"
+      }
+    },
+    "definition": {
+      "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+      "contentVersion": "1.0.0.0",
+      "parameters": {
+        "$connections": { "type": "Object", "defaultValue": {} },
+        "$authentication": { "type": "SecureObject", "defaultValue": {} },
+        "spSiteUrl": {
+          "type": "String",
+          "defaultValue": "https://contoso.sharepoint.com/sites/ReguFlow",
+          "metadata": { "description": "Absolute URL of the ReguFlow SharePoint site." }
+        },
+        "documentRegistryList": {
+          "type": "String",
+          "defaultValue": "Document Registry",
+          "metadata": { "description": "Contract lists[DocumentRegistry].title. Also used verbatim in the _api getbytitle() REST path." }
+        },
+        "systemStateList": {
+          "type": "String",
+          "defaultValue": "ReguFlow System State",
+          "metadata": { "description": "Contract lists[SystemState].title. Holds the ModuleCompletionPosted marker. StateKey is indexed and unique." }
+        },
+        "serviceAccountEmail": {
+          "type": "String",
+          "defaultValue": "svc-reguflow@contoso.com",
+          "metadata": { "description": "Identity the flows run as. Used by the trigger condition so the flow never reacts to an automated write." }
+        },
+        "itAdminEmail": {
+          "type": "String",
+          "defaultValue": "it-admins@contoso.com",
+          "metadata": { "description": "Told when the celebration could not be posted, or when the compensating marker delete failed and the marker must be removed by hand before the module can be celebrated." }
+        },
+        "regulatoryTeamGroupId": {
+          "type": "String",
+          "defaultValue": "${REGULATORY_TEAM_GROUP_ID}",
+          "metadata": { "description": "Entra group id of the Team owning the Regulatory Affairs channel." }
+        },
+        "regulatoryChannelId": {
+          "type": "String",
+          "defaultValue": "19:9a1c7d3e5b8f42a0b6c4d2e1f70a5c93@thread.tacv2",
+          "metadata": { "description": "Channel id of the 'Regulatory Affairs' channel. Contract teams.regulatoryChannelName." }
+        },
+        "registryAppUrl": {
+          "type": "String",
+          "defaultValue": "https://apps.powerapps.com/play/e/default-contoso/a/reguflow-registry",
+          "metadata": { "description": "Deep link to the ReguFlow readiness scorecard." }
+        },
+        "flowTimeZone": {
+          "type": "String",
+          "defaultValue": "Eastern Standard Time",
+          "metadata": { "description": "Windows time zone id matching contract escalation.timezone." }
+        },
+        "modulePageSize": {
+          "type": "Int",
+          "defaultValue": 500,
+          "metadata": { "description": "Rows per page of the cursor-paged per-module read. Kept well under contract limits.sharePointViewThreshold (5000)." }
+        },
+        "maxModulePages": {
+          "type": "Int",
+          "defaultValue": 20,
+          "metadata": { "description": "Hard stop on the paging loop. Reaching it means the owner shout-out would be computed over a partial module, so the celebration is abandoned rather than posted with a truncated list." }
+        },
+        "versionWalkLimit": {
+          "type": "Int",
+          "defaultValue": 20,
+          "metadata": { "description": "How many versions are read in the single versions call, enough to locate the trigger's own version even after a burst of edits." }
+        }
+      },
+      "triggers": {
+        "When_an_item_is_created_or_modified": {
+          "type": "OpenApiConnection",
+          "description": "SELF-WRITE GUARD. This flow writes only to the SystemState list, never to Document Registry, so it cannot literally re-trigger itself. The Editor condition is still applied so that automated registry writes from the sibling flows (the Daily Reminder EscalationLevel stamp, the Document Approval status transitions, the Audit Logger shadow-column repair) never raise a celebration, and so the guard does not silently disappear if this flow later gains a registry write. The second condition narrows the trigger to items that are currently in a ready status, which is the only case that can complete a module. CONCURRENCY 1: two documents approved seconds apart used to be able to race between the marker read and the marker write; the run is short and never waits on a person, so serialising it is free.",
+          "recurrence": { "frequency": "Minute", "interval": 2 },
+          "splitOn": "@triggerOutputs()?['body/value']",
+          "conditions": [
+            { "expression": "@not(equals(toLower(coalesce(triggerOutputs()?['body/Editor/Email'], '')), toLower(parameters('serviceAccountEmail'))))" },
+            { "expression": "@contains(createArray('Approved','Submitted'), coalesce(triggerOutputs()?['body/Status/Value'], ''))" }
+          ],
+          "inputs": {
+            "host": {
+              "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+              "connectionName": "shared_sharepointonline",
+              "operationId": "GetOnUpdatedItems"
+            },
+            "parameters": {
+              "dataset": "@parameters('spSiteUrl')",
+              "table": "@parameters('documentRegistryList')"
+            },
+            "authentication": "@parameters('$authentication')"
+          },
+          "runtimeConfiguration": {
+            "concurrency": { "runs": 1 }
+          }
+        }
+      },
+      "actions": {
+        "Compose_service_account": {
+          "type": "Compose",
+          "description": "FAIL CLOSED. The trigger's loop guard compares the item's Editor against this parameter; an empty value would make that comparison vacuous and let the flow react to its own siblings' writes.",
+          "runAfter": {},
+          "inputs": "@toLower(trim(coalesce(parameters('serviceAccountEmail'), '')))"
+        },
+        "Condition_service_account_missing": {
+          "type": "If",
+          "runAfter": { "Compose_service_account": ["Succeeded"] },
+          "expression": {
+            "and": [{ "equals": ["@empty(outputs('Compose_service_account'))", true] }]
+          },
+          "actions": {
+            "Terminate_service_account_missing": {
+              "type": "Terminate",
+              "runAfter": {},
+              "inputs": {
+                "runStatus": "Failed",
+                "runError": {
+                  "code": "ReguFlowServiceAccountNotConfigured",
+                  "message": "The serviceAccountEmail parameter is empty, so the trigger's service-account exclusion cannot be evaluated. The flow refuses to run rather than celebrating its own siblings' writes."
+                }
+              }
+            }
+          },
+          "else": { "actions": {} }
+        },
+        "Initialize_PreviousStatus": {
+          "type": "InitializeVariable",
+          "runAfter": { "Condition_service_account_missing": ["Succeeded"] },
+          "inputs": { "variables": [{ "name": "PreviousStatus", "type": "string", "value": "" }] }
+        },
+        "Initialize_StatusAtTrigger": {
+          "type": "InitializeVariable",
+          "runAfter": { "Initialize_PreviousStatus": ["Succeeded"] },
+          "inputs": { "variables": [{ "name": "StatusAtTrigger", "type": "string", "value": "" }] }
+        },
+        "Initialize_Cursor": {
+          "type": "InitializeVariable",
+          "runAfter": { "Initialize_StatusAtTrigger": ["Succeeded"] },
+          "inputs": { "variables": [{ "name": "Cursor", "type": "integer", "value": 0 }] }
+        },
+        "Initialize_MorePages": {
+          "type": "InitializeVariable",
+          "runAfter": { "Initialize_Cursor": ["Succeeded"] },
+          "inputs": { "variables": [{ "name": "MorePages", "type": "boolean", "value": true }] }
+        },
+        "Initialize_PagesRead": {
+          "type": "InitializeVariable",
+          "runAfter": { "Initialize_MorePages": ["Succeeded"] },
+          "inputs": { "variables": [{ "name": "PagesRead", "type": "integer", "value": 0 }] }
+        },
+        "Initialize_ModuleDocuments": {
+          "type": "InitializeVariable",
+          "runAfter": { "Initialize_PagesRead": ["Succeeded"] },
+          "inputs": { "variables": [{ "name": "ModuleDocuments", "type": "array", "value": [] }] }
+        },
+        "Initialize_Truncated": {
+          "type": "InitializeVariable",
+          "runAfter": { "Initialize_ModuleDocuments": ["Succeeded"] },
+          "inputs": { "variables": [{ "name": "Truncated", "type": "boolean", "value": false }] }
+        },
+        "Try_read_previous_version": {
+          "type": "Scope",
+          "description": "The SharePoint trigger does not expose previous values, so the versions collection is read - ONCE - and both sides of the comparison come out of that single payload. Isolated in a Scope so a REST failure fails closed (no post) rather than causing a spurious celebration.",
+          "runAfter": { "Initialize_Truncated": ["Succeeded"] },
+          "actions": {
+            "Get_item_versions": {
+              "type": "OpenApiConnection",
+              "runAfter": {},
+              "inputs": {
+                "host": {
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+                  "connectionName": "shared_sharepointonline",
+                  "operationId": "HttpRequest"
+                },
+                "parameters": {
+                  "dataset": "@parameters('spSiteUrl')",
+                  "parameters/method": "GET",
+                  "parameters/uri": "_api/web/lists/getbytitle('@{parameters('documentRegistryList')}')/items(@{triggerOutputs()?['body/ID']})/versions?$top=@{parameters('versionWalkLimit')}",
+                  "parameters/headers": {
+                    "Accept": "application/json;odata=nometadata"
+                  }
+                },
+                "authentication": "@parameters('$authentication')"
+              }
+            },
+            "Compose_versions": {
+              "type": "Compose",
+              "description": "The versions collection is returned newest first.",
+              "runAfter": { "Get_item_versions": ["Succeeded"] },
+              "inputs": "@coalesce(body('Get_item_versions')?['value'], json('[]'))"
+            },
+            "Compose_trigger_version_label": {
+              "type": "Compose",
+              "runAfter": { "Compose_versions": ["Succeeded"] },
+              "inputs": "@string(coalesce(triggerOutputs()?['body/{OData__UIVersionString}'], triggerOutputs()?['body/OData__UIVersionString'], ''))"
+            },
+            "Filter_trigger_version": {
+              "type": "Query",
+              "runAfter": { "Compose_trigger_version_label": ["Succeeded"] },
+              "inputs": {
+                "from": "@outputs('Compose_versions')",
+                "where": "@and(not(empty(outputs('Compose_trigger_version_label'))), equals(string(coalesce(item()?['VersionLabel'], '')), outputs('Compose_trigger_version_label')))"
+              }
+            },
+            "Compose_evaluated_version": {
+              "type": "Compose",
+              "description": "The version the TRIGGER fired for. Falling back to the newest version only when the trigger's own version has already aged out of the window keeps the old behaviour as a last resort instead of as the default.",
+              "runAfter": { "Filter_trigger_version": ["Succeeded"] },
+              "inputs": "@if(empty(body('Filter_trigger_version')), first(outputs('Compose_versions')), first(body('Filter_trigger_version')))"
+            },
+            "Filter_older_versions": {
+              "type": "Query",
+              "runAfter": { "Compose_evaluated_version": ["Succeeded"] },
+              "inputs": {
+                "from": "@outputs('Compose_versions')",
+                "where": "@less(int(coalesce(item()?['VersionId'], 0)), int(coalesce(outputs('Compose_evaluated_version')?['VersionId'], 0)))"
+              }
+            },
+            "Compose_previous_version": {
+              "type": "Compose",
+              "description": "The newest version older than the evaluated one. Null for a brand new item with a single version, which the guard below reads as 'no previous ready status'.",
+              "runAfter": { "Filter_older_versions": ["Succeeded"] },
+              "inputs": "@first(body('Filter_older_versions'))"
+            },
+            "Set_previous_status": {
+              "type": "SetVariable",
+              "runAfter": { "Compose_previous_version": ["Succeeded"] },
+              "inputs": {
+                "name": "PreviousStatus",
+                "value": "@string(coalesce(outputs('Compose_previous_version')?['Status'], ''))"
+              }
+            },
+            "Set_status_at_trigger": {
+              "type": "SetVariable",
+              "runAfter": { "Set_previous_status": ["Succeeded"] },
+              "inputs": {
+                "name": "StatusAtTrigger",
+                "value": "@string(coalesce(outputs('Compose_evaluated_version')?['Status'], ''))"
+              }
+            }
+          }
+        },
+        "Catch_read_previous_version": {
+          "type": "Scope",
+          "description": "Fail closed. Without a trustworthy previous status the flow cannot tell a real completion from an incidental re-save, so it exits without posting rather than risking a duplicate celebration.",
+          "runAfter": { "Try_read_previous_version": ["Failed", "TimedOut"] },
+          "actions": {
+            "Compose_version_read_failure": {
+              "type": "Compose",
+              "runAfter": {},
+              "inputs": {
+                "message": "Could not read the previous version of the registry item. No celebration was posted.",
+                "itemId": "@triggerOutputs()?['body/ID']",
+                "detail": "@result('Try_read_previous_version')"
+              }
+            },
+            "Terminate_after_version_read_failure": {
+              "type": "Terminate",
+              "runAfter": { "Compose_version_read_failure": ["Succeeded"] },
+              "inputs": { "runStatus": "Succeeded" }
+            }
+          }
+        },
+        "Condition_not_a_transition_into_ready": {
+          "type": "If",
+          "description": "GUARD 1. Both halves matter. If the version the trigger fired for is not itself in a ready status, this run is looking at the wrong write. If the item was ALREADY in a ready status before that write, then somebody simply touched a document in a module that was finished long ago. Either way, exit without posting.",
+          "runAfter": { "Try_read_previous_version": ["Succeeded"] },
+          "expression": {
+            "or": [
+              { "equals": ["@contains(createArray('Approved','Submitted'), variables('StatusAtTrigger'))", false] },
+              { "equals": ["@contains(createArray('Approved','Submitted'), variables('PreviousStatus'))", true] }
+            ]
+          },
+          "actions": {
+            "Terminate_not_a_transition": {
+              "type": "Terminate",
+              "runAfter": {},
+              "inputs": { "runStatus": "Succeeded" }
+            }
+          },
+          "else": { "actions": {} }
+        },
+        "Get_incomplete_module_documents": {
+          "type": "OpenApiConnection",
+          "description": "PRD 3.3.3: count documents in the same eCTDModule whose Status is not in the ready set. Only the existence of one is needed, so $top is 1. eCTDModule is an indexed column and leads the filter.",
+          "runAfter": { "Condition_not_a_transition_into_ready": ["Succeeded"] },
+          "inputs": {
+            "host": {
+              "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+              "connectionName": "shared_sharepointonline",
+              "operationId": "GetItems"
+            },
+            "parameters": {
+              "dataset": "@parameters('spSiteUrl')",
+              "table": "@parameters('documentRegistryList')",
+              "$filter": "eCTDModule eq '@{triggerOutputs()?['body/eCTDModule/Value']}' and Status ne 'Approved' and Status ne 'Submitted'",
+              "$top": 1
+            },
+            "authentication": "@parameters('$authentication')"
+          }
+        },
+        "Condition_module_still_incomplete": {
+          "type": "If",
+          "runAfter": { "Get_incomplete_module_documents": ["Succeeded"] },
+          "expression": {
+            "and": [{ "equals": ["@empty(body('Get_incomplete_module_documents')?['value'])", false] }]
+          },
+          "actions": {
+            "Terminate_module_still_incomplete": {
+              "type": "Terminate",
+              "runAfter": {},
+              "inputs": { "runStatus": "Succeeded" }
+            }
+          },
+          "else": { "actions": {} }
+        },
+        "Until_all_module_pages_read": {
+          "type": "Until",
+          "description": "Full module read for the document count and the distinct owner shout-out, paged by ID cursor. The previous single $top=5000 read with minimumItemCount 5000 truncated SILENTLY once a module passed the view threshold (runtime R-M10). limit.count must be a literal in a Logic Apps Until, so it mirrors the maxModulePages parameter default of 20.",
+          "runAfter": { "Condition_module_still_incomplete": ["Succeeded"] },
+          "expression": "@equals(variables('MorePages'), false)",
+          "limit": { "count": 20, "timeout": "PT30M" },
+          "actions": {
+            "Get_module_documents_page": {
+              "type": "OpenApiConnection",
+              "runAfter": {},
+              "inputs": {
+                "host": {
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+                  "connectionName": "shared_sharepointonline",
+                  "operationId": "GetItems"
+                },
+                "parameters": {
+                  "dataset": "@parameters('spSiteUrl')",
+                  "table": "@parameters('documentRegistryList')",
+                  "$filter": "ID gt @{variables('Cursor')} and eCTDModule eq '@{triggerOutputs()?['body/eCTDModule/Value']}'",
+                  "$orderby": "ID asc",
+                  "$top": "@parameters('modulePageSize')"
+                },
+                "authentication": "@parameters('$authentication')"
+              }
+            },
+            "Apply_to_each_module_document": {
+              "type": "Foreach",
+              "description": "Appends one row at a time rather than one page at a time, so ModuleDocuments stays a flat list of documents. Sequential because appending to an array variable concurrently is not safe.",
+              "runAfter": { "Get_module_documents_page": ["Succeeded"] },
+              "foreach": "@outputs('Get_module_documents_page')?['body/value']",
+              "runtimeConfiguration": { "concurrency": { "repetitions": 1 } },
+              "actions": {
+                "Append_module_document": {
+                  "type": "AppendToArrayVariable",
+                  "runAfter": {},
+                  "inputs": {
+                    "name": "ModuleDocuments",
+                    "value": "@items('Apply_to_each_module_document')"
+                  }
+                }
+              }
+            },
+            "Increment_pages_read": {
+              "type": "IncrementVariable",
+              "runAfter": { "Apply_to_each_module_document": ["Succeeded"] },
+              "inputs": { "name": "PagesRead", "value": 1 }
+            },
+            "Set_more_pages": {
+              "type": "SetVariable",
+              "runAfter": { "Increment_pages_read": ["Succeeded"] },
+              "inputs": {
+                "name": "MorePages",
+                "value": "@and(equals(length(outputs('Get_module_documents_page')?['body/value']), parameters('modulePageSize')), less(variables('PagesRead'), parameters('maxModulePages')))"
+              }
+            },
+            "Condition_page_limit_reached": {
+              "type": "If",
+              "runAfter": { "Set_more_pages": ["Succeeded"] },
+              "expression": {
+                "and": [
+                  { "equals": ["@greaterOrEquals(variables('PagesRead'), parameters('maxModulePages'))", true] },
+                  { "equals": ["@length(outputs('Get_module_documents_page')?['body/value'])", "@parameters('modulePageSize')"] }
+                ]
+              },
+              "actions": {
+                "Set_truncated": {
+                  "type": "SetVariable",
+                  "runAfter": {},
+                  "inputs": { "name": "Truncated", "value": true }
+                }
+              },
+              "else": { "actions": {} }
+            },
+            "Set_cursor": {
+              "type": "SetVariable",
+              "runAfter": { "Condition_page_limit_reached": ["Succeeded"] },
+              "inputs": {
+                "name": "Cursor",
+                "value": "@if(empty(outputs('Get_module_documents_page')?['body/value']), variables('Cursor'), int(last(outputs('Get_module_documents_page')?['body/value'])?['ID']))"
+              }
+            }
+          }
+        },
+        "Condition_module_read_unusable": {
+          "type": "If",
+          "description": "A truncated module read would produce a celebration with a partial owner list and a wrong document count, and an empty module can never be complete (contract readinessScoring.emptyModuleBehaviour = notApplicable). Both exit without posting; the module is celebrated on the next qualifying write once the cause is fixed.",
+          "runAfter": { "Until_all_module_pages_read": ["Succeeded"] },
+          "expression": {
+            "or": [
+              { "equals": ["@variables('Truncated')", true] },
+              { "equals": ["@length(variables('ModuleDocuments'))", 0] }
+            ]
+          },
+          "actions": {
+            "Terminate_module_read_unusable": {
+              "type": "Terminate",
+              "runAfter": {},
+              "inputs": { "runStatus": "Succeeded" }
+            }
+          },
+          "else": { "actions": {} }
+        },
+        "Compose_marker_key": {
+          "type": "Compose",
+          "description": "Contract lists[SystemState].StateKey, unique and indexed. No lookback window: the marker never expires, so the celebration posts exactly once per module for the life of the system, which is what DEVIATION D-11 has always claimed.",
+          "runAfter": { "Condition_module_read_unusable": ["Succeeded"] },
+          "inputs": "@concat('ModuleCompletionPosted|', string(coalesce(triggerOutputs()?['body/eCTDModule/Value'], 'unknown')))"
+        },
+        "Try_claim_completion_marker": {
+          "type": "Scope",
+          "description": "GUARD 2, and the lock. The marker is read and then created BEFORE the post. Because StateKey enforces unique values, a second run that gets past the read is rejected by SharePoint on the create, which is what makes the double-post impossible rather than merely unlikely.",
+          "runAfter": { "Compose_marker_key": ["Succeeded"] },
+          "actions": {
+            "Get_completion_marker": {
+              "type": "OpenApiConnection",
+              "runAfter": {},
+              "inputs": {
+                "host": {
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+                  "connectionName": "shared_sharepointonline",
+                  "operationId": "GetItems"
+                },
+                "parameters": {
+                  "dataset": "@parameters('spSiteUrl')",
+                  "table": "@parameters('systemStateList')",
+                  "$filter": "StateKey eq '@{outputs('Compose_marker_key')}'",
+                  "$top": 1
+                },
+                "authentication": "@parameters('$authentication')"
+              }
+            },
+            "Condition_already_posted": {
+              "type": "If",
+              "runAfter": { "Get_completion_marker": ["Succeeded"] },
+              "expression": {
+                "and": [{ "equals": ["@empty(body('Get_completion_marker')?['value'])", false] }]
+              },
+              "actions": {
+                "Terminate_already_posted": {
+                  "type": "Terminate",
+                  "runAfter": {},
+                  "inputs": { "runStatus": "Succeeded" }
+                }
+              },
+              "else": { "actions": {} }
+            },
+            "Create_completion_marker": {
+              "type": "OpenApiConnection",
+              "runAfter": { "Condition_already_posted": ["Succeeded"] },
+              "inputs": {
+                "host": {
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+                  "connectionName": "shared_sharepointonline",
+                  "operationId": "PostItem"
+                },
+                "parameters": {
+                  "dataset": "@parameters('spSiteUrl')",
+                  "table": "@parameters('systemStateList')",
+                  "item/Title": "@{outputs('Compose_marker_key')}",
+                  "item/StateKey": "@{outputs('Compose_marker_key')}",
+                  "item/StateValue": "@{formatDateTime(utcNow(), 'yyyy-MM-ddTHH:mm:ssZ')}",
+                  "item/UpdatedAt": "@{utcNow()}",
+                  "item/UpdatedBy": "ReguFlow-ModuleCompletion"
+                },
+                "authentication": "@parameters('$authentication')"
+              }
+            }
+          }
+        },
+        "Catch_claim_completion_marker": {
+          "type": "Scope",
+          "description": "The claim was rejected - almost always because a concurrent run already holds the marker, which the unique index enforces. Exit quietly: the other run is posting.",
+          "runAfter": { "Try_claim_completion_marker": ["Failed", "TimedOut"] },
+          "actions": {
+            "Compose_marker_claim_failure": {
+              "type": "Compose",
+              "runAfter": {},
+              "inputs": {
+                "message": "The ModuleCompletionPosted marker could not be claimed, so another run is posting this celebration or the SystemState list is unavailable. Nothing was posted by this run.",
+                "markerKey": "@outputs('Compose_marker_key')",
+                "detail": "@result('Try_claim_completion_marker')"
+              }
+            },
+            "Terminate_marker_not_claimed": {
+              "type": "Terminate",
+              "runAfter": { "Compose_marker_claim_failure": ["Succeeded"] },
+              "inputs": { "runStatus": "Succeeded" }
+            }
+          }
+        },
+        "Select_owner_names": {
+          "type": "Select",
+          "description": "Teams renders TextBlock.text as Markdown, so a display name is escaped before it is joined into the shout-out (security M7).",
+          "runAfter": { "Try_claim_completion_marker": ["Succeeded"] },
+          "inputs": {
+            "from": "@variables('ModuleDocuments')",
+            "select": "@replace(replace(replace(replace(replace(replace(string(coalesce(item()?['Owner']?['DisplayName'], item()?['Owner']?['Email'], item()?['OwnerEmailText'], 'unassigned')), '\\', '\\\\'), '*', '\\*'), '_', '\\_'), '[', '\\['), ']', '\\]'), '`', '\\`')"
+          }
+        },
+        "Compose_distinct_owners": {
+          "type": "Compose",
+          "runAfter": { "Select_owner_names": ["Succeeded"] },
+          "inputs": "@join(union(body('Select_owner_names'), body('Select_owner_names')), ', ')"
+        },
+        "Compose_final_document_markdown": {
+          "type": "Compose",
+          "runAfter": { "Compose_distinct_owners": ["Succeeded"] },
+          "inputs": "@replace(replace(replace(replace(replace(replace(concat(string(coalesce(triggerOutputs()?['body/DocumentID'], 'unknown')), ' - ', string(coalesce(triggerOutputs()?['body/DocumentName'], 'untitled'))), '\\', '\\\\'), '*', '\\*'), '_', '\\_'), '[', '\\['), ']', '\\]'), '`', '\\`')"
+        },
+        "Compose_celebration_card": {
+          "type": "Compose",
+          "description": "Mirrors adaptive-cards/module-celebration-card.json.",
+          "runAfter": { "Compose_final_document_markdown": ["Succeeded"] },
+          "inputs": {
+            "type": "AdaptiveCard",
+            "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+            "version": "1.4",
+            "speak": "@{triggerOutputs()?['body/eCTDModule/Value']} is complete. Every document is approved or submitted.",
+            "body": [
+              {
+                "type": "Container",
+                "style": "good",
+                "bleed": true,
+                "items": [
+                  {
+                    "type": "TextBlock",
+                    "text": "@{triggerOutputs()?['body/eCTDModule/Value']} is complete",
+                    "weight": "Bolder",
+                    "size": "Large",
+                    "wrap": true
+                  },
+                  {
+                    "type": "TextBlock",
+                    "text": "Every document in this eCTD module is Approved or Submitted",
+                    "isSubtle": true,
+                    "spacing": "None",
+                    "wrap": true
+                  }
+                ]
+              },
+              {
+                "type": "FactSet",
+                "spacing": "Medium",
+                "facts": [
+                  { "title": "Module", "value": "@{triggerOutputs()?['body/eCTDModule/Value']}" },
+                  { "title": "Documents", "value": "@{length(variables('ModuleDocuments'))}" },
+                  { "title": "Completed", "value": "@{formatDateTime(convertFromUtc(utcNow(), parameters('flowTimeZone')), 'yyyy-MM-dd')} (America/New_York)" },
+                  { "title": "Final document", "value": "@{outputs('Compose_final_document_markdown')}" }
+                ]
+              },
+              {
+                "type": "TextBlock",
+                "text": "Thank you to the owners",
+                "weight": "Bolder",
+                "spacing": "Medium",
+                "wrap": true
+              },
+              {
+                "type": "TextBlock",
+                "text": "@{outputs('Compose_distinct_owners')}",
+                "wrap": true
+              },
+              {
+                "type": "TextBlock",
+                "text": "Module readiness is now 100 percent. The overall submission scorecard has been updated.",
+                "isSubtle": true,
+                "wrap": true,
+                "size": "Small",
+                "spacing": "Medium"
+              }
+            ],
+            "actions": [
+              {
+                "type": "Action.OpenUrl",
+                "title": "Open readiness scorecard",
+                "url": "@{parameters('registryAppUrl')}"
+              }
+            ]
+          }
+        },
+        "Post_celebration_card_to_channel": {
+          "type": "OpenApiConnection",
+          "runAfter": { "Compose_celebration_card": ["Succeeded"] },
+          "inputs": {
+            "host": {
+              "apiId": "/providers/Microsoft.PowerApps/apis/shared_teams",
+              "connectionName": "shared_teams",
+              "operationId": "PostCardToConversation"
+            },
+            "parameters": {
+              "poster": "Flow bot",
+              "location": "Channel",
+              "body": {
+                "recipient": {
+                  "groupId": "@parameters('regulatoryTeamGroupId')",
+                  "channelId": "@parameters('regulatoryChannelId')"
+                },
+                "messageBody": "@{string(outputs('Compose_celebration_card'))}"
+              }
+            },
+            "authentication": "@parameters('$authentication')"
+          },
+          "runtimeConfiguration": {
+            "retryPolicy": { "type": "exponential", "count": 3, "interval": "PT10S", "minimumInterval": "PT5S", "maximumInterval": "PT1M" }
+          }
+        },
+        "Condition_post_failed": {
+          "type": "If",
+          "description": "COMPENSATION. The marker is the lock, so it is taken before the post; if the post then fails the marker has to be released, otherwise the module could never be celebrated. If the release itself fails, IT is told exactly which SystemState row to delete by hand - the one case where a human has to intervene, made explicit rather than left as a permanently silent module.",
+          "runAfter": { "Post_celebration_card_to_channel": ["Succeeded", "Failed", "TimedOut"] },
+          "expression": {
+            "and": [{ "not": { "equals": ["@actions('Post_celebration_card_to_channel')?['status']", "Succeeded"] } }]
+          },
+          "actions": {
+            "Try_release_completion_marker": {
+              "type": "Scope",
+              "runAfter": {},
+              "actions": {
+                "Delete_completion_marker": {
+                  "type": "OpenApiConnection",
+                  "runAfter": {},
+                  "inputs": {
+                    "host": {
+                      "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+                      "connectionName": "shared_sharepointonline",
+                      "operationId": "DeleteItem"
+                    },
+                    "parameters": {
+                      "dataset": "@parameters('spSiteUrl')",
+                      "table": "@parameters('systemStateList')",
+                      "id": "@body('Create_completion_marker')?['ID']"
+                    },
+                    "authentication": "@parameters('$authentication')"
+                  }
+                }
+              }
+            },
+            "Catch_release_completion_marker": {
+              "type": "Scope",
+              "runAfter": { "Try_release_completion_marker": ["Failed", "TimedOut"] },
+              "actions": {
+                "Send_marker_stuck_email": {
+                  "type": "OpenApiConnection",
+                  "runAfter": {},
+                  "inputs": {
+                    "host": {
+                      "apiId": "/providers/Microsoft.PowerApps/apis/shared_office365",
+                      "connectionName": "shared_office365",
+                      "operationId": "SendEmailV2"
+                    },
+                    "parameters": {
+                      "emailMessage/To": "@parameters('itAdminEmail')",
+                      "emailMessage/Subject": "ReguFlow module completion marker is stuck for @{outputs('Compose_marker_key')}",
+                      "emailMessage/Body": "<html><body style=\"font-family:Segoe UI,Arial,sans-serif\"><p>The ReguFlow module completion celebration could not be posted to the Regulatory Affairs channel, and the compensating delete of its lock row also failed. Until that row is removed, this module will never be celebrated.</p><table cellpadding=\"6\" style=\"border-collapse:collapse\"><tr><td><strong>SystemState StateKey</strong></td><td>@{outputs('Compose_marker_key')}</td></tr><tr><td><strong>SystemState item id</strong></td><td>@{body('Create_completion_marker')?['ID']}</td></tr><tr><td><strong>Detected (UTC)</strong></td><td>@{utcNow()}</td></tr></table><p>Delete that row from the ReguFlow System State list and re-save any document in the module to re-run the check.</p></body></html>",
+                      "emailMessage/Importance": "Normal"
+                    },
+                    "authentication": "@parameters('$authentication')"
+                  }
+                }
+              }
+            },
+            "Terminate_post_failed": {
+              "type": "Terminate",
+              "runAfter": {
+                "Try_release_completion_marker": ["Succeeded", "Failed", "Skipped", "TimedOut"],
+                "Catch_release_completion_marker": ["Succeeded", "Failed", "Skipped", "TimedOut"]
+              },
+              "inputs": {
+                "runStatus": "Failed",
+                "runError": {
+                  "code": "ReguFlowCelebrationNotPosted",
+                  "message": "The module completion card could not be posted to the Regulatory Affairs channel. The completion marker was released so the celebration can still fire on the next qualifying write."
+                }
+              }
+            }
+          },
+          "else": { "actions": {} }
+        }
+      },
+      "outputs": {}
+    }
+  }
+}

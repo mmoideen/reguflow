@@ -1,0 +1,44 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# Build output
+dist/
+build/
+*.tsbuildinfo
+
+# Test / coverage
+coverage/
+.nyc_output/
+.vitest/
+
+# Power Platform build artifacts
+*.msapp
+*.zip
+!src/teams/**/*.zip.keep
+obj/
+bin/
+.pac/
+
+# Environment & secrets — never commit tenant config
+.env
+.env.*
+!.env.example
+*.pfx
+*.cer
+*.pem
+appsettings.local.json
+tenant.local.json
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.swp
+
+# Logs
+*.log
+npm-debug.log*

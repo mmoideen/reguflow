@@ -1,0 +1,780 @@
+# =============================================================================
+# Review - Kanban review board (PRD 3.2.2, 6.1)
+#
+# NO DRAG AND DROP. Power Apps canvas has no native drag-and-drop primitive:
+# there is no pointer-move event, no drop target and no reorder gesture on
+# galleries. Rather than fake it, the board uses an explicit two-step move:
+# select a card, then choose a target status from the move panel. This is
+# documented in src/powerapps/README.md under "Known canvas limitations".
+#
+# Every move is validated by TransitionBlockReason() in App.fx.yaml, which is
+# the single implementation of contract.statusMachine: the transition must
+# exist, the caller's role must appear in that transition's allowedRoles, and
+# every guard on that transition must pass. Registry uses the same function.
+#
+# Colour coding follows contract.dueDateBands exactly, via DueBandLabel() /
+# DueBandColor(): red overdue, yellow due today through today+2, green beyond,
+# and documents already in a ready status are never flagged.
+# =============================================================================
+Review As screen:
+    Properties:
+        Fill: =nfColorPageBg
+        OnVisible: |-
+            =If(
+                varUserRoleResolved && !RoleCanSeeScreen(varUserRole, "Review"),
+                Notify("You do not have access to the review board.", NotificationType.Error);
+                Navigate(Dashboard, ScreenTransition.None),
+                IsEmpty(colBoard),
+                Select(btnBoardLoadMore)
+            )
+
+    Children:
+        - navRailV As rectangle:
+            Properties:
+                X: =0
+                Y: =0
+                Width: =200
+                Height: =Parent.Height
+                Fill: =RGBA(255, 255, 255, 1)
+                BorderColor: =nfColorBorder
+                BorderThickness: =1
+
+        - navBrandV As label:
+            Properties:
+                X: =20
+                Y: =20
+                Width: =160
+                Height: =32
+                Text: ="ReguFlow"
+                Color: =nfColorBrand
+                Size: =18
+                FontWeight: =FontWeight.Bold
+
+        - navDashboardV As button:
+            Properties:
+                X: =12
+                Y: =104
+                Width: =176
+                Height: =40
+                Text: ="Dashboard"
+                Align: =Align.Left
+                PaddingLeft: =16
+                Fill: =RGBA(255, 255, 255, 1)
+                Color: =nfColorTextPrimary
+                HoverFill: =nfColorSurfaceAlt
+                BorderColor: =nfColorBorder
+                BorderThickness: =1
+                Visible: |-
+                    =RoleCanSeeScreen(varUserRole, "Dashboard")
+                OnSelect: =Navigate(Dashboard, ScreenTransition.None)
+
+        - navRegistryV As button:
+            Properties:
+                X: =12
+                Y: =150
+                Width: =176
+                Height: =40
+                Text: ="Registry"
+                Align: =Align.Left
+                PaddingLeft: =16
+                Fill: =RGBA(255, 255, 255, 1)
+                Color: =nfColorTextPrimary
+                HoverFill: =nfColorSurfaceAlt
+                BorderColor: =nfColorBorder
+                BorderThickness: =1
+                Visible: |-
+                    =RoleCanSeeScreen(varUserRole, "Registry")
+                OnSelect: =Navigate(Registry, ScreenTransition.None)
+
+        - navReviewV As button:
+            Properties:
+                X: =12
+                Y: =196
+                Width: =176
+                Height: =40
+                Text: ="Review board"
+                Align: =Align.Left
+                PaddingLeft: =16
+                Fill: =nfColorBrand
+                Color: =nfColorOnAccent
+                HoverFill: =nfColorBrandDark
+                BorderThickness: =0
+                OnSelect: =false
+
+        - navAdminV As button:
+            Properties:
+                X: =12
+                Y: =242
+                Width: =176
+                Height: =40
+                Text: ="Admin"
+                Align: =Align.Left
+                PaddingLeft: =16
+                Fill: =RGBA(255, 255, 255, 1)
+                Color: =nfColorTextPrimary
+                HoverFill: =nfColorSurfaceAlt
+                BorderColor: =nfColorBorder
+                BorderThickness: =1
+                Visible: |-
+                    =RoleCanSeeScreen(varUserRole, "Admin")
+                OnSelect: =Navigate(Admin, ScreenTransition.None)
+
+        # ------------------------------------------------------------------
+        # Header and board filters
+        # ------------------------------------------------------------------
+        - boardTitle As label:
+            Properties:
+                X: =228
+                Y: =20
+                Width: =420
+                Height: =32
+                Text: ="Review board"
+                Size: =20
+                FontWeight: =FontWeight.Semibold
+                Color: =nfColorTextPrimary
+                Role: =TextRole.Heading1
+
+        - boardScopeNote As label:
+            Properties:
+                X: =228
+                Y: =52
+                Width: =620
+                Height: =22
+                Size: =9
+                Color: =nfColorTextSecondary
+                Text: |-
+                    =If(
+                        varUserRole = "DocumentReviewers",
+                        "Showing only documents where you are the assigned reviewer. The server filters on your email, so your documents are on the first page wherever they sit in the registry.",
+                        "Select a card, then choose a target status. Canvas apps have no drag and drop."
+                    )
+
+        - drpBoardModule As dropdown:
+            Properties:
+                X: =Parent.Width - 560
+                Y: =26
+                Width: =170
+                Height: =36
+                Items: =Sort(colModules, SortIndex, SortOrder.Ascending)
+                Value: ="ModuleName"
+                AllowEmptySelection: =true
+                SelectMultiple: =false
+                AccessibleLabel: ="Filter board by eCTD module"
+
+        - dpBoardDueTo As datepicker:
+            Properties:
+                X: =Parent.Width - 380
+                Y: =26
+                Width: =150
+                Height: =36
+                DefaultDate: =Blank()
+                BorderColor: =nfColorBorder
+                AccessibleLabel: ="Show documents due on or before"
+
+        - btnBoardApply As button:
+            Properties:
+                X: =Parent.Width - 220
+                Y: =26
+                Width: =110
+                Height: =36
+                Text: ="Apply"
+                Fill: =nfColorBrand
+                Color: =nfColorOnAccent
+                HoverFill: =nfColorBrandDark
+                BorderThickness: =0
+                OnSelect: |-
+                    =Set(varBoardModule, drpBoardModule.Selected.ModuleName);
+                    Set(
+                        varBoardDueToUtc,
+                        If(
+                            IsBlank(dpBoardDueTo.SelectedDate),
+                            ToUtcInstant(Date(2999, 12, 31)),
+                            ToUtcInstant(DateAdd(DayOnly(dpBoardDueTo.SelectedDate), 1, TimeUnit.Days))
+                        )
+                    );
+                    Clear(colBoard);
+                    Set(varBoardCursor, 0);
+                    Set(varBoardHasMore, true);
+                    Set(varSelectedBoardDoc, Blank());
+                    Select(btnBoardLoadMore)
+
+        - btnBoardRefresh As button:
+            Properties:
+                X: =Parent.Width - 100
+                Y: =26
+                Width: =76
+                Height: =36
+                Text: ="Refresh"
+                Fill: =RGBA(255, 255, 255, 1)
+                Color: =nfColorTextPrimary
+                BorderColor: =nfColorBorder
+                BorderThickness: =1
+                OnSelect: |-
+                    =Refresh(DocumentRegistry);
+                    Clear(colBoard);
+                    Set(varBoardCursor, 0);
+                    Set(varBoardHasMore, true);
+                    Select(btnBoardLoadMore)
+
+        # ------------------------------------------------------------------
+        # Kanban columns. Outer horizontal gallery = one column per status;
+        # inner vertical gallery = the cards in that column.
+        # ------------------------------------------------------------------
+        - galKanbanColumns As gallery.galleryHorizontal:
+            Properties:
+                X: =220
+                Y: =84
+                Width: =Parent.Width - 244 - If(IsBlank(varSelectedBoardDoc), 0, 320)
+                Height: =Parent.Height - 148
+                TemplateSize: =230
+                TemplatePadding: =8
+                ShowScrollbar: =true
+                Items: =Sort(colStatuses, SortIndex, SortOrder.Ascending)
+            Children:
+                - colBackdrop As rectangle:
+                    Properties:
+                        X: =4
+                        Y: =0
+                        Width: =214
+                        Height: =Parent.TemplateHeight
+                        Fill: =nfColorSurfaceAlt
+                        BorderColor: =nfColorBorder
+                        BorderThickness: =1
+
+                - colAccent As rectangle:
+                    Properties:
+                        X: =4
+                        Y: =0
+                        Width: =214
+                        Height: =4
+                        Fill: =StatusFill(ThisItem.StatusName)
+
+                - colHeading As label:
+                    Properties:
+                        X: =14
+                        Y: =10
+                        Width: =150
+                        Height: =26
+                        Size: =11
+                        FontWeight: =FontWeight.Semibold
+                        Color: =nfColorTextPrimary
+                        Text: =ThisItem.StatusName
+
+                - colCount As label:
+                    Properties:
+                        X: =160
+                        Y: =10
+                        Width: =52
+                        Height: =26
+                        Align: =Align.Right
+                        Size: =11
+                        Color: =nfColorTextSecondary
+                        Text: |-
+                            =CountRows(Filter(colBoard, StatusName = ThisItem.StatusName))
+
+                - galKanbanCards As gallery.galleryVertical:
+                    Properties:
+                        X: =8
+                        Y: =42
+                        Width: =206
+                        Height: =Parent.TemplateHeight - 50
+                        TemplateSize: =92
+                        TemplatePadding: =6
+                        ShowScrollbar: =true
+                        Items: |-
+                            =// ThisItem here is the OUTER gallery's record (the status
+                            // column), because a nested gallery's Items property is
+                            // evaluated in the parent gallery's record scope.
+                            //
+                            // DELEGATION: colBoard is a collection that the delegated
+                            // query in btnBoardLoadMore already populated, so this
+                            // filter is in-memory. Reviewer scoping is now done
+                            // SERVER-side, on the indexed ReviewerEmailText shadow
+                            // column, so this repeat of it is defence in depth over a
+                            // page that is already scoped - not the thing that makes
+                            // the board correct.
+                            Sort(
+                                Filter(
+                                    colBoard,
+                                    StatusName = ThisItem.StatusName,
+                                    varUserRole <> "DocumentReviewers"
+                                        || ReviewerEmail = varUserEmail
+                                ),
+                                DueDay,
+                                SortOrder.Ascending
+                            )
+                    Children:
+                        - cmpCard As DocumentCard:
+                            Properties:
+                                X: =0
+                                Y: =0
+                                Width: =198
+                                Height: =86
+                                DocumentIdText: =ThisItem.DocumentID
+                                DocumentName: =ThisItem.DocumentName
+                                ModuleName: =ThisItem.ModuleName
+                                OwnerName: =Coalesce(ThisItem.OwnerName, "Unassigned")
+                                StatusName: =ThisItem.StatusName
+                                DueDay: =ThisItem.DueDay
+                                TodayDay: =varTodayDay
+                                IsSelected: |-
+                                    =!IsBlank(varSelectedBoardDoc) && varSelectedBoardDoc.ID = ThisItem.ID
+                                OnSelect: |-
+                                    =Set(varSelectedBoardDoc, ThisItem);
+                                    Reset(txtBoardNote)
+
+        - lblBoardCount As label:
+            Properties:
+                X: =228
+                Y: =Parent.Height - 56
+                Width: =420
+                Height: =32
+                Size: =10
+                Color: =nfColorTextSecondary
+                Text: |-
+                    ="Board holds " & CountRows(colBoard) & " documents"
+                    & If(varBoardHasMore, " - more available", " - end of results")
+
+        - btnBoardLoadMore As button:
+            Properties:
+                X: =660
+                Y: =Parent.Height - 56
+                Width: =170
+                Height: =34
+                Text: |-
+                    =If(varBoardLoading, "Loading...", "Load next " & varRegistryPageSize)
+                DisplayMode: |-
+                    =If(varBoardHasMore && !varBoardLoading, DisplayMode.Edit, DisplayMode.Disabled)
+                Fill: =nfColorSurface
+                Color: =nfColorBrand
+                BorderColor: =nfColorBrand
+                BorderThickness: =1
+                OnSelect: |-
+                    =// THE board query. Same page-by-ID pattern as the Registry
+                    // screen, so the board never loads the whole list either.
+                    //
+                    // DELEGATION:
+                    //   ID > varBoardCursor          delegable ('gt' on the item id).
+                    //   DueDate < varBoardDueToUtc   delegable ('lt', DueDate indexed).
+                    //   eCTDModule.Value = ...       delegable ('eq', indexed Choice).
+                    //   ReviewerEmailText = ...      delegable ('eq' on an indexed Text
+                    //                                column). This is contract v2.0.0's
+                    //                                shadow of the Reviewer PERSON column,
+                    //                                which SharePoint delegates under NO
+                    //                                operator.
+                    //   Sort(..., ID)                delegable.
+                    // No status predicate: the board needs every status column.
+                    //
+                    // WHY THE REVIEWER FILTER MOVED SERVER-SIDE (R-H6). This screen is
+                    // a Document Reviewer's ONLY screen. Fetching 100 documents by ID
+                    // and then filtering Reviewer in the client meant a reviewer whose
+                    // documents happen to be items 380-450 opened the board, saw an
+                    // empty Kanban, and had to press "Load next 100" four times before
+                    // any of their own work appeared - with nothing on screen to
+                    // suggest that was what an empty board meant. At 5000 documents it
+                    // is fifty presses. Now the server returns their documents on the
+                    // first page.
+                    //
+                    // NOTE: ReviewerEmailText is written by the flows, so a reviewer
+                    // assigned seconds ago appears after the next Audit Logger cycle.
+                    // The Reviewer person column stays authoritative; this is an index.
+                    Set(varBoardLoading, true);
+                    Set(
+                        varBoardReviewerEmail,
+                        If(varUserRole = "DocumentReviewers", varUserEmail, "")
+                    );
+
+                    ClearCollect(
+                        colBoardTemp,
+                        ForAll(
+                            FirstN(
+                                Sort(
+                                    If(
+                                        !IsBlank(varBoardModule) && Len(varBoardReviewerEmail) > 0,
+                                        Filter(
+                                            DocumentRegistry,
+                                            ID > varBoardCursor,
+                                            DueDate < varBoardDueToUtc,
+                                            eCTDModule.Value = varBoardModule,
+                                            ReviewerEmailText = varBoardReviewerEmail
+                                        ),
+
+                                        !IsBlank(varBoardModule),
+                                        Filter(
+                                            DocumentRegistry,
+                                            ID > varBoardCursor,
+                                            DueDate < varBoardDueToUtc,
+                                            eCTDModule.Value = varBoardModule
+                                        ),
+
+                                        Len(varBoardReviewerEmail) > 0,
+                                        Filter(
+                                            DocumentRegistry,
+                                            ID > varBoardCursor,
+                                            DueDate < varBoardDueToUtc,
+                                            ReviewerEmailText = varBoardReviewerEmail
+                                        ),
+
+                                        Filter(
+                                            DocumentRegistry,
+                                            ID > varBoardCursor,
+                                            DueDate < varBoardDueToUtc
+                                        )
+                                    ),
+                                    ID,
+                                    SortOrder.Ascending
+                                ),
+                                varRegistryPageSize
+                            ) As d,
+                            {
+                                ID: d.ID,
+                                DocumentID: d.DocumentID,
+                                DocumentName: d.DocumentName,
+                                ModuleName: d.eCTDModule.Value,
+                                StatusName: d.Status.Value,
+                                DueDay: SpDay(d.DueDate),
+                                ReviewDueDay: SpDay(d.ReviewDueDate),
+                                OwnerName: d.Owner.DisplayName,
+                                OwnerEmail: Lower(Coalesce(d.Owner.Email, "")),
+                                ReviewerName: d.Reviewer.DisplayName,
+                                ReviewerEmail: Lower(Coalesce(d.Reviewer.Email, "")),
+                                DocumentLink: d.SharePointDocumentLink,
+                                EscalationLevel: d.EscalationLevel
+                            }
+                        )
+                    );
+
+                    // The page is already scoped by the server, so the cursor can
+                    // simply follow it. A short page means the server has nothing
+                    // left that matches - it no longer means "we threw most of it
+                    // away in the client and cannot tell".
+                    Set(varBoardHasMore, CountRows(colBoardTemp) = varRegistryPageSize);
+                    Set(varBoardCursor, Coalesce(Max(colBoardTemp, ID), varBoardCursor));
+
+                    // Defence in depth only. The server-side ReviewerEmailText
+                    // predicate above is what scopes the board; SharePoint
+                    // item-level permissions are the actual boundary.
+                    If(
+                        varUserRole = "DocumentReviewers",
+                        RemoveIf(colBoardTemp, ReviewerEmail <> varUserEmail)
+                    );
+
+                    Collect(colBoard, colBoardTemp);
+                    Clear(colBoardTemp);
+                    Set(varBoardLoading, false)
+
+        # ------------------------------------------------------------------
+        # Move panel - the substitute for drag and drop.
+        # ------------------------------------------------------------------
+        - movePanel As groupContainer.manualLayoutContainer:
+            Properties:
+                X: =Parent.Width - 312
+                Y: =84
+                Width: =288
+                Height: =Parent.Height - 108
+                Visible: =!IsBlank(varSelectedBoardDoc)
+                Fill: =nfColorSurface
+                BorderColor: =nfColorBorder
+                BorderThickness: =1
+            Children:
+                - moveTitle As label:
+                    Properties:
+                        X: =16
+                        Y: =12
+                        Width: =Parent.Width - 60
+                        Height: =44
+                        Size: =12
+                        FontWeight: =FontWeight.Semibold
+                        Color: =nfColorTextPrimary
+                        Text: =varSelectedBoardDoc.DocumentName
+
+                - moveClose As icon:
+                    Properties:
+                        Icon: =Icon.Cancel
+                        X: =Parent.Width - 38
+                        Y: =14
+                        Width: =22
+                        Height: =22
+                        Color: =nfColorTextSecondary
+                        OnSelect: =Set(varSelectedBoardDoc, Blank())
+                        AccessibleLabel: ="Close move panel"
+
+                - moveMeta As label:
+                    Properties:
+                        X: =16
+                        Y: =58
+                        Width: =Parent.Width - 32
+                        Height: =76
+                        Size: =9
+                        Color: =nfColorTextSecondary
+                        Text: |-
+                            =varSelectedBoardDoc.DocumentID & "  |  " & varSelectedBoardDoc.ModuleName & Char(10)
+                            & "Current status: " & varSelectedBoardDoc.StatusName & Char(10)
+                            & "Owner: " & Coalesce(varSelectedBoardDoc.OwnerName, "Unassigned") & Char(10)
+                            & "Reviewer: " & Coalesce(varSelectedBoardDoc.ReviewerName, "Unassigned")
+
+                - moveNoteLabel As label:
+                    Properties:
+                        X: =16
+                        Y: =138
+                        Width: =Parent.Width - 32
+                        Height: =20
+                        Size: =9
+                        Color: =nfColorTextPrimary
+                        Text: ="Reviewer comments (required to reject)"
+
+                - txtBoardNote As text:
+                    Properties:
+                        X: =16
+                        Y: =160
+                        Width: =Parent.Width - 32
+                        Height: =62
+                        Mode: =TextMode.MultiLine
+                        HintText: ="Reviewer comments"
+                        BorderColor: =nfColorBorder
+                        AccessibleLabel: ="Reviewer comments for this move"
+
+                - moveHeading As label:
+                    Properties:
+                        X: =16
+                        Y: =232
+                        Width: =Parent.Width - 32
+                        Height: =22
+                        Size: =11
+                        FontWeight: =FontWeight.Semibold
+                        Color: =nfColorTextPrimary
+                        Text: ="Move to"
+
+                - moveEmpty As label:
+                    Properties:
+                        X: =16
+                        Y: =258
+                        Width: =Parent.Width - 32
+                        Height: =44
+                        Size: =9
+                        Color: =nfColorTextSecondary
+                        Visible: =CountRows(galMoveTargets.AllItems) = 0
+                        Text: |-
+                            ="There is no transition out of " & varSelectedBoardDoc.StatusName & " that your role may perform."
+
+                - galMoveTargets As gallery.galleryVertical:
+                    Properties:
+                        X: =10
+                        Y: =256
+                        Width: =Parent.Width - 20
+                        Height: =Parent.Height - 276
+                        TemplateSize: =88
+                        TemplatePadding: =4
+                        ShowScrollbar: =true
+                        Items: |-
+                            =// Straight out of contract.statusMachine.transitions, and
+                            // already narrowed to the transitions this role is allowed
+                            // to perform. The guards are still re-checked on the button
+                            // itself, so a visible target is not an authorised move.
+                            ForAll(
+                                Filter(
+                                    nfTransitions,
+                                    FromStatus = varSelectedBoardDoc.StatusName,
+                                    !IsBlank(Find("|" & varUserRole & "|", AllowedRoles))
+                                ) As t,
+                                { ToStatus: t.ToStatus }
+                            )
+                    Children:
+                        - btnMoveTarget As button:
+                            Properties:
+                                X: =0
+                                Y: =0
+                                Width: =Parent.TemplateWidth - 8
+                                Height: =34
+                                Text: |-
+                                    ="Move to " & ThisItem.ToStatus
+                                Size: =10
+                                Fill: =StatusFill(ThisItem.ToStatus)
+                                Color: =StatusTextColor(ThisItem.ToStatus)
+                                BorderThickness: =0
+                                DisplayMode: |-
+                                    =If(
+                                        CanTransition(
+                                            varSelectedBoardDoc.StatusName,
+                                            ThisItem.ToStatus,
+                                            varUserRole,
+                                            varSelectedBoardDoc.OwnerEmail,
+                                            varSelectedBoardDoc.ReviewerEmail,
+                                            varSelectedBoardDoc.ReviewDueDay,
+                                            varTodayDay,
+                                            varSelectedBoardDoc.DocumentLink,
+                                            LookUp(colScorecard, ID = varSelectedBoardDoc.ID, LatestReviewApproved),
+                                            txtBoardNote.Text
+                                        ),
+                                        DisplayMode.Edit,
+                                        DisplayMode.Disabled
+                                    )
+                                OnSelect: |-
+                                    =// Re-validate at the moment of the move. The button
+                                    // being enabled is a hint; this is the check.
+                                    With(
+                                        {
+                                            target: ThisItem.ToStatus,
+                                            doc: varSelectedBoardDoc,
+                                            approved: LookUp(colScorecard, ID = varSelectedBoardDoc.ID, LatestReviewApproved)
+                                        },
+                                        With(
+                                            {
+                                                reason:
+                                                    TransitionBlockReason(
+                                                        doc.StatusName,
+                                                        target,
+                                                        varUserRole,
+                                                        doc.OwnerEmail,
+                                                        doc.ReviewerEmail,
+                                                        doc.ReviewDueDay,
+                                                        varTodayDay,
+                                                        doc.DocumentLink,
+                                                        approved,
+                                                        txtBoardNote.Text
+                                                    ),
+                                                note: Trim(Coalesce(txtBoardNote.Text, ""))
+                                            },
+                                            If(
+                                                Len(reason) > 0,
+                                                Notify(reason, NotificationType.Error, 8000),
+                                                With(
+                                                    { rec: LookUp(DocumentRegistry, ID = doc.ID) },
+                                                    IfError(
+                                                        // Comments is OMITTED when there is no
+                                                        // note. An append-only column appends
+                                                        // whatever it is handed, so re-sending
+                                                        // the unchanged history added a version
+                                                        // duplicating the entire thread on every
+                                                        // move; and writing history-plus-entry
+                                                        // is a read-modify-write with no ETag,
+                                                        // which loses a concurrent append
+                                                        // outright (R-M6).
+                                                        If(
+                                                            Len(note) = 0,
+                                                            Patch(
+                                                                DocumentRegistry,
+                                                                rec,
+                                                                {
+                                                                    Status: { Value: target },
+                                                                    // Stamped at the moment of the
+                                                                    // write, never from a value
+                                                                    // cached at OnStart (R-M3).
+                                                                    ApprovalDate:
+                                                                        Switch(
+                                                                            target,
+                                                                            "Approved", DayOnly(Now()),
+                                                                            "Submitted", rec.ApprovalDate,
+                                                                            Blank()
+                                                                        ),
+                                                                    // contract.statusMachine
+                                                                    // .escalationResetStatuses -
+                                                                    // ANY ready status, not only
+                                                                    // the terminal one (R-C1).
+                                                                    EscalationLevel:
+                                                                        If(ResetsEscalationLevel(target), 0, rec.EscalationLevel)
+                                                                }
+                                                            ),
+                                                            Patch(
+                                                                DocumentRegistry,
+                                                                rec,
+                                                                {
+                                                                    Status: { Value: target },
+                                                                    ApprovalDate:
+                                                                        Switch(
+                                                                            target,
+                                                                            "Approved", DayOnly(Now()),
+                                                                            "Submitted", rec.ApprovalDate,
+                                                                            Blank()
+                                                                        ),
+                                                                    EscalationLevel:
+                                                                        If(ResetsEscalationLevel(target), 0, rec.EscalationLevel),
+                                                                    // ONLY the new entry.
+                                                                    Comments:
+                                                                        Text(Now(), DateTimeFormat.ShortDateTime24)
+                                                                        & " - " & varUserName
+                                                                        & " (" & doc.StatusName & " to " & target & "): "
+                                                                        & note
+                                                                }
+                                                            )
+                                                        );
+                                                        // Keep the board in step without a
+                                                        // full reload: patch the one row.
+                                                        UpdateIf(
+                                                            colBoard,
+                                                            ID = doc.ID,
+                                                            { StatusName: target }
+                                                        );
+                                                        UpdateIf(
+                                                            colScorecard,
+                                                            ID = doc.ID,
+                                                            {
+                                                                StatusName: target,
+                                                                IsReady: IsReadyStatus(target)
+                                                            }
+                                                        );
+                                                        Set(varSelectedBoardDoc, LookUp(colBoard, ID = doc.ID));
+                                                        Reset(txtBoardNote);
+                                                        Notify("Moved to " & target & ".", NotificationType.Success, 3000),
+
+                                                        Notify("Move not saved: " & FirstError.Message, NotificationType.Error, 8000)
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+
+                        - lblMoveReason As label:
+                            Properties:
+                                X: =0
+                                Y: =36
+                                Width: =Parent.TemplateWidth - 8
+                                Height: =44
+                                Size: =8
+                                Color: =nfColorDanger
+                                Text: |-
+                                    =// txtBoardNote.Text is the note being supplied WITH
+                                    // this move. contract.guardDefinitions
+                                    // .reviewerCommentsPresent refuses comments inherited
+                                    // from an earlier review cycle, so nothing read back
+                                    // off the document or off a previous assignment is
+                                    // passed here.
+                                    TransitionBlockReason(
+                                        varSelectedBoardDoc.StatusName,
+                                        ThisItem.ToStatus,
+                                        varUserRole,
+                                        varSelectedBoardDoc.OwnerEmail,
+                                        varSelectedBoardDoc.ReviewerEmail,
+                                        varSelectedBoardDoc.ReviewDueDay,
+                                        varTodayDay,
+                                        varSelectedBoardDoc.DocumentLink,
+                                        LookUp(colScorecard, ID = varSelectedBoardDoc.ID, LatestReviewApproved),
+                                        txtBoardNote.Text
+                                    )
+
+        # ------------------------------------------------------------------
+        # Shared scorecard loader. This screen reads LatestReviewApproved out
+        # of colScorecard on every move button, and reviewers are forwarded
+        # here from the Dashboard and never go back - so the collection has to
+        # be kept fresh HERE, not on a screen they left (R-H6).
+        # ------------------------------------------------------------------
+        - cmpScorecardLoaderV As ScorecardLoader:
+            Properties:
+                X: =-400
+                Y: =-400
+                Width: =1
+                Height: =1
+                Visible: =false
+                Active: =true
+
+        - lblBoardStaleWarning As label:
+            Properties:
+                X: =228
+                Y: =Parent.Height - 26
+                Width: =Parent.Width - 260
+                Height: =22
+                Size: =8
+                Color: =nfColorDanger
+                Visible: =varReviewDataTruncated
+                Text: |-
+                    ="Not every review assignment could be loaded, so a document that has in fact been approved may still refuse the move to QC Pending. Raise the app's data row limit (Settings > General > Data row limit) before signing anything off."

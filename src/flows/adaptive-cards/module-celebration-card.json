@@ -1,0 +1,66 @@
+{
+  "type": "AdaptiveCard",
+  "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+  "version": "1.4",
+  "speak": "Module 2 is complete. Every document is approved or submitted.",
+  "body": [
+    {
+      "type": "Container",
+      "style": "good",
+      "bleed": true,
+      "items": [
+        {
+          "type": "TextBlock",
+          "text": "Module 2 is complete",
+          "weight": "Bolder",
+          "size": "Large",
+          "wrap": true
+        },
+        {
+          "type": "TextBlock",
+          "text": "Every document in this eCTD module is Approved or Submitted",
+          "isSubtle": true,
+          "spacing": "None",
+          "wrap": true
+        }
+      ]
+    },
+    {
+      "type": "FactSet",
+      "spacing": "Medium",
+      "facts": [
+        { "title": "Module", "value": "Module 2" },
+        { "title": "Documents", "value": "14" },
+        { "title": "Completed", "value": "2026-08-28 (America/New_York)" },
+        { "title": "Final document", "value": "REG-2026-0014 - Clinical Summary" }
+      ]
+    },
+    {
+      "type": "TextBlock",
+      "text": "Thank you to the owners",
+      "weight": "Bolder",
+      "spacing": "Medium",
+      "wrap": true
+    },
+    {
+      "type": "TextBlock",
+      "text": "Jane Doe, Arun Patel, Marta Silva",
+      "wrap": true
+    },
+    {
+      "type": "TextBlock",
+      "text": "Module readiness is now 100 percent. The overall submission scorecard has been updated.",
+      "isSubtle": true,
+      "wrap": true,
+      "size": "Small",
+      "spacing": "Medium"
+    }
+  ],
+  "actions": [
+    {
+      "type": "Action.OpenUrl",
+      "title": "Open readiness scorecard",
+      "url": "https://apps.powerapps.com/play/e/default-contoso/a/reguflow-registry"
+    }
+  ]
+}

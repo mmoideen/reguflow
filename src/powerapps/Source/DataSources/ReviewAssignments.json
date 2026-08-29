@@ -1,0 +1,112 @@
+{
+  "$comment": "ReguFlow SharePoint list data source, generated from contracts/reguflow.contract.json v2.0.0. ${SHAREPOINT_SITE_URL} and ${REVIEW_ASSIGNMENTS_LIST_GUID} are environment bindings, not literals: substitute the target site URL and the list GUID before packing (see src/powerapps/README.md, 'Binding the data sources').",
+  "ContractVersion": "2.0.0",
+  "ContractKey": "ReviewAssignments",
+  "Description": "One row per review cycle for a document. A document can be reviewed more than once (reject -> rework -> re-review), so this is a one-to-many child of Document Registry.",
+  "DataSources": [
+    {
+      "Type": "ServiceInfo",
+      "Name": "Review Assignments",
+      "ServiceKind": "SharePoint",
+      "ApiId": "/providers/microsoft.powerapps/apis/shared_sharepointonline",
+      "DatasetName": "${SHAREPOINT_SITE_URL}",
+      "TableName": "${REVIEW_ASSIGNMENTS_LIST_GUID}",
+      "RelativeUrl": "Lists/ReviewAssignments",
+      "TemplateType": 100,
+      "IsWritable": true,
+      "EnableVersioning": true,
+      "MajorVersionLimit": 100,
+      "ColumnsMetadata": [
+        {
+          "Name": "AssignmentID",
+          "DisplayName": "Assignment ID",
+          "SharePointType": "Text",
+          "IsRequired": true,
+          "IsIndexed": true,
+          "EnforceUniqueValues": true,
+          "DelegableOperators": "=, <>, StartsWith",
+          "Notes": "Format RA-YYYY-NNNN."
+        },
+        {
+          "Name": "RegistryDocumentID",
+          "DisplayName": "Document",
+          "SharePointType": "Lookup",
+          "IsRequired": true,
+          "IsIndexed": true,
+          "LookupList": "DocumentRegistry",
+          "LookupField": "DocumentID",
+          "DelegableOperators": "none - Lookup columns are NEVER delegable under any operator",
+          "Notes": "Lookup on DocumentID. The lookup target column MUST be indexed and unique, which is why DocumentID carries enforceUniqueValues."
+        },
+        {
+          "Name": "Reviewer",
+          "DisplayName": "Reviewer",
+          "SharePointType": "User",
+          "IsRequired": true,
+          "IsIndexed": true,
+          "DelegableOperators": "none - Person columns are NEVER delegable under any operator",
+          "Notes": "Indexed because the reviewer queue filters on Reviewer = [Me], and an unindexed filter breaks past the 5000-item view threshold."
+        },
+        {
+          "Name": "AssignedDate",
+          "DisplayName": "Assigned Date",
+          "SharePointType": "DateTime",
+          "IsRequired": false,
+          "IsIndexed": false,
+          "DelegableOperators": "=, <>, <, <=, >, >="
+        },
+        {
+          "Name": "DueDate",
+          "DisplayName": "Due Date",
+          "SharePointType": "DateTime",
+          "IsRequired": true,
+          "IsIndexed": true,
+          "DelegableOperators": "=, <>, <, <=, >, >="
+        },
+        {
+          "Name": "ReviewStatus",
+          "DisplayName": "Review Status",
+          "SharePointType": "Choice",
+          "IsRequired": true,
+          "IsIndexed": true,
+          "Choices": [
+            "Pending",
+            "In Progress",
+            "Complete",
+            "Overdue"
+          ],
+          "DelegableOperators": "=, <> (single select, via .Value)"
+        },
+        {
+          "Name": "ReviewOutcome",
+          "DisplayName": "Review Outcome",
+          "SharePointType": "Choice",
+          "IsRequired": false,
+          "IsIndexed": false,
+          "Choices": [
+            "Approved",
+            "Rejected"
+          ],
+          "DelegableOperators": "=, <> (single select, via .Value)",
+          "Notes": "ReviewStatus=Complete is ambiguous on its own; the outcome records whether the reviewer approved or rejected."
+        },
+        {
+          "Name": "ReviewerComments",
+          "DisplayName": "Reviewer Comments",
+          "SharePointType": "Note",
+          "IsRequired": false,
+          "IsIndexed": false,
+          "DelegableOperators": "none - multi-line text is not a delegable filter target"
+        },
+        {
+          "Name": "CompletedDate",
+          "DisplayName": "Completed Date",
+          "SharePointType": "DateTime",
+          "IsRequired": false,
+          "IsIndexed": false,
+          "DelegableOperators": "=, <>, <, <=, >, >="
+        }
+      ]
+    }
+  ]
+}

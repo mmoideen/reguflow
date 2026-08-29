@@ -1,0 +1,83 @@
+{
+  "$comment": "ReguFlow SharePoint document library data source, generated from contracts/reguflow.contract.json v2.0.0. ${SHAREPOINT_SITE_URL} and ${ECTD_DOCUMENTS_LIBRARY_GUID} are environment bindings, not literals: substitute the target site URL and the list GUID before packing (see src/powerapps/README.md, 'Binding the data sources').",
+  "ContractVersion": "2.0.0",
+  "ContractKey": "eCTDDocuments",
+  "Description": "Version-controlled storage for the physical submission files.",
+  "DataSources": [
+    {
+      "Type": "ServiceInfo",
+      "Name": "eCTD Documents",
+      "ServiceKind": "SharePoint",
+      "ApiId": "/providers/microsoft.powerapps/apis/shared_sharepointonline",
+      "DatasetName": "${SHAREPOINT_SITE_URL}",
+      "TableName": "${ECTD_DOCUMENTS_LIBRARY_GUID}",
+      "RelativeUrl": "eCTDDocuments",
+      "TemplateType": 101,
+      "IsWritable": true,
+      "EnableVersioning": true,
+      "MajorVersionLimit": 500,
+      "ColumnsMetadata": [
+        {
+          "Name": "eCTDModule",
+          "DisplayName": "eCTD Module",
+          "SharePointType": "Choice",
+          "IsRequired": true,
+          "IsIndexed": true,
+          "Choices": [
+            "Module 1",
+            "Module 2",
+            "Module 3",
+            "Module 4",
+            "Module 5"
+          ],
+          "DelegableOperators": "=, <> (single select, via .Value)"
+        },
+        {
+          "Name": "DocumentType",
+          "DisplayName": "Document Type",
+          "SharePointType": "Choice",
+          "IsRequired": true,
+          "IsIndexed": false,
+          "Choices": [
+            "Protocol",
+            "Report",
+            "Summary",
+            "Correspondence",
+            "Other"
+          ],
+          "DelegableOperators": "=, <> (single select, via .Value)"
+        },
+        {
+          "Name": "DocVersion",
+          "DisplayName": "Version",
+          "SharePointType": "Text",
+          "IsRequired": false,
+          "IsIndexed": false,
+          "DelegableOperators": "=, <>, StartsWith"
+        },
+        {
+          "Name": "Owner",
+          "DisplayName": "Owner",
+          "SharePointType": "User",
+          "IsRequired": true,
+          "IsIndexed": false,
+          "DelegableOperators": "none - Person columns are NEVER delegable under any operator"
+        },
+        {
+          "Name": "FileStatus",
+          "DisplayName": "Status",
+          "SharePointType": "Choice",
+          "IsRequired": true,
+          "IsIndexed": true,
+          "Choices": [
+            "Draft",
+            "Final",
+            "Superseded"
+          ],
+          "DelegableOperators": "=, <> (single select, via .Value)",
+          "Notes": "Internal name is FileStatus to avoid colliding with the Document Registry Status column when both are surfaced in one Power Apps data context, and to avoid the reserved '_Status' field."
+        }
+      ]
+    }
+  ]
+}

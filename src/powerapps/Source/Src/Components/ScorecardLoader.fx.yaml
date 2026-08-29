@@ -1,0 +1,358 @@
+# =============================================================================
+# ScorecardLoader - THE registry projection, hosted on every screen
+#
+# WHY THIS IS A COMPONENT AND NOT A BUTTON ON THE DASHBOARD
+# ---------------------------------------------------------
+# colScorecard is not dashboard furniture. Registry and Review both read
+# LatestReviewApproved out of it to evaluate the contract's reviewApproved
+# guard, and Admin reads it for the escalation preview and the submission
+# target scope. It used to be loaded by a hidden button on the Dashboard, which
+# is a screen Document Reviewers are FORWARDED OFF as soon as their role
+# resolves and never return to - so their move buttons evaluated whatever
+# review state happened to exist at bootstrap, for the rest of the session
+# (R-H6). Power Fx has no behaviour-returning user-defined function, so the
+# shared action is a component with its own worker button and its own timers.
+# Each screen hosts one instance; only the visible screen's timers tick, so the
+# 30 second refresh in contract.performanceTargets.galleryRefreshSeconds
+# follows the user rather than staying behind on the Dashboard.
+#
+# AccessAppScope must stay true: the worker writes the app-scope collections
+# (colRegistryRaw, colReviewAssignments, colScorecard, colModuleReadiness) and
+# the app-scope variables every screen reads.
+# =============================================================================
+ScorecardLoader As component:
+    CustomProperties:
+        Active:
+            PropertyKind: Input
+            DisplayName: Active
+            Description: Set false to suspend loading and refreshing on a screen that does not need the scorecard.
+            DataType: Boolean
+        RefreshMs:
+            PropertyKind: Input
+            DisplayName: Refresh interval
+            Description: Auto-refresh interval in milliseconds. Defaults to contract.performanceTargets.galleryRefreshSeconds.
+            DataType: Number
+
+    Properties:
+        Width: =1
+        Height: =1
+        Visible: =false
+        AccessAppScope: =true
+        Active: =true
+        RefreshMs: =nfScorecardRefreshMs
+
+    Children:
+        # ------------------------------------------------------------------
+        # The single definition of "load the scorecard".
+        # ------------------------------------------------------------------
+        - scLoadWorker As button:
+            Properties:
+                X: =0
+                Y: =0
+                Width: =1
+                Height: =1
+                Visible: =false
+                Text: ="Load scorecard"
+                OnSelect: |-
+                    =// Re-seed the cached calendar day BEFORE anything reads it.
+                    // A Teams-embedded session lives for days; a value frozen at
+                    // OnStart would band a Monday document against Friday and,
+                    // worse, was previously stamped into ApprovalDate (R-M3).
+                    // Nothing writes these into a record any more - every Patch
+                    // stamps DayOnly(Now()) evaluated at the moment of the write.
+                    Set(varToday, DateAdd(Today(), 0));
+                    Set(varTodayDay, DayOnly(varToday));
+                    Set(varTodayUtc, ToUtcInstant(varTodayDay));
+
+                    // PRD 6.1 / DEVIATIONS D-04. A role that can reach neither
+                    // the registry nor the review board never receives document
+                    // names, owner or reviewer identity, or file links - they
+                    // are not projected into the client at all, not merely
+                    // hidden by a Visible property (sec M1 / R-M12).
+                    Set(varShowDocumentDetail, RoleSeesDocumentDetail(varUserRole));
+
+                    Concurrent(
+                        // DELEGATION: this is a projection of the WHOLE registry,
+                        // not a filtered query, and ForAll is not delegable - it
+                        // returns at most the app's data row limit, which is a
+                        // studio setting carried in Source/Properties.json and
+                        // NOT the contract constant nfDelegationLimit. Truncation
+                        // is therefore detected empirically below.
+                        IfError(
+                            ClearCollect(
+                                colRegistryRaw,
+                                ForAll(
+                                    DocumentRegistry As d,
+                                    {
+                                        ID: d.ID,
+                                        DocumentID: d.DocumentID,
+                                        DocumentName: If(varShowDocumentDetail, d.DocumentName, Blank()),
+                                        Section: If(varShowDocumentDetail, d.Section, Blank()),
+                                        ModuleName: d.eCTDModule.Value,
+                                        StatusName: d.Status.Value,
+                                        DueDay: SpDay(d.DueDate),
+                                        ReviewDueDay: SpDay(d.ReviewDueDate),
+                                        ApprovalDay: SpDay(d.ApprovalDate),
+                                        TargetDay: SpDay(d.SubmissionTargetDate),
+                                        OwnerName: If(varShowDocumentDetail, d.Owner.DisplayName, Blank()),
+                                        OwnerEmail: If(varShowDocumentDetail, Lower(Coalesce(d.Owner.Email, "")), ""),
+                                        ReviewerName: If(varShowDocumentDetail, d.Reviewer.DisplayName, Blank()),
+                                        ReviewerEmail: If(varShowDocumentDetail, Lower(Coalesce(d.Reviewer.Email, "")), ""),
+                                        DocVersion: d.DocVersion,
+                                        DocumentLink: If(varShowDocumentDetail, d.SharePointDocumentLink, Blank()),
+                                        EscalationLevel: d.EscalationLevel
+                                    }
+                                )
+                            ),
+                            Notify("Could not read the Document Registry: " & FirstError.Message, NotificationType.Error)
+                        ),
+
+                        // contract.roles[].listPermissions grants Executives
+                        // "None" on Review Assignments. Issuing the query anyway
+                        // produced an expected 403 and a red error toast twice a
+                        // minute on the only screen that role can see (R-H8), so
+                        // the read is gated on the role rather than on the error.
+                        If(
+                            RoleCanReadReviewAssignments(varUserRole),
+                            IfError(
+                                ClearCollect(
+                                    colReviewAssignments,
+                                    ForAll(
+                                        ReviewAssignments As ra,
+                                        {
+                                            ID: ra.ID,
+                                            AssignmentID: ra.AssignmentID,
+                                            DocId: ra.RegistryDocumentID.Value,
+                                            IsComplete: ra.ReviewStatus.Value = "Complete",
+                                            Outcome: ra.ReviewOutcome.Value,
+                                            AssignedDate: ra.AssignedDate,
+                                            CompletedDate: ra.CompletedDate,
+                                            ReviewerEmail: Lower(Coalesce(ra.Reviewer.Email, ""))
+                                        }
+                                    )
+                                ),
+                                Notify("Could not read Review Assignments: " & FirstError.Message, NotificationType.Error)
+                            ),
+                            Clear(colReviewAssignments)
+                        )
+                    );
+
+                    // ---- EMPIRICAL truncation detection ---------------------
+                    // The old test compared the row count against the CONSTANT
+                    // nfDelegationLimit (2000). The real cap is the app's data
+                    // row limit setting, which defaults to 500, so on any
+                    // re-import the banner could never fire and the executive
+                    // scorecard was silently computed over an oldest-first
+                    // subset - biased UPWARD, because the newest documents are
+                    // the least complete (R-C3).
+                    //
+                    // Instead: ask the server for ONE MORE ROW than came back.
+                    // ForAll returns rows in ID order, so if any row exists past
+                    // the highest ID we loaded, the load was cut short - and
+                    // this holds whatever the real cap turns out to be.
+                    // Filter on ID is delegable and FirstN(..., 1) makes it a
+                    // single-row probe, so it costs one cheap request.
+                    Set(
+                        varScorecardTruncated,
+                        !IsEmpty(
+                            FirstN(
+                                Filter(DocumentRegistry, ID > Coalesce(Max(colRegistryRaw, ID), 0)),
+                                1
+                            )
+                        )
+                    );
+
+                    // The same probe for Review Assignments, which previously had
+                    // NO truncation check at all. Once completed assignments pass
+                    // the cap, LatestReviewApproved silently becomes false for
+                    // every document above it and the reviewApproved guard blocks
+                    // legitimate sign-offs with no explanation (R-C3).
+                    Set(
+                        varReviewDataTruncated,
+                        RoleCanReadReviewAssignments(varUserRole)
+                            && !IsEmpty(
+                                FirstN(
+                                    Filter(ReviewAssignments, ID > Coalesce(Max(colReviewAssignments, ID), 0)),
+                                    1
+                                )
+                            )
+                    );
+
+                    // The contract has no configuration list, so the programme
+                    // submission target is seeded from the latest per-document
+                    // SubmissionTargetDate until an administrator sets one.
+                    If(
+                        IsBlank(varProgrammeTarget),
+                        Set(
+                            varProgrammeTarget,
+                            First(
+                                Sort(
+                                    Filter(colRegistryRaw, !IsBlank(TargetDay)),
+                                    TargetDay,
+                                    SortOrder.Descending
+                                )
+                            ).TargetDay
+                        )
+                    );
+
+                    ClearCollect(
+                        colScorecard,
+                        ForAll(
+                            colRegistryRaw As d,
+                            With(
+                                { mine: Filter(colReviewAssignments, DocId = d.DocumentID) },
+                                With(
+                                    {
+                                        // contract.statusMachine.assignmentRanking:
+                                        // completed assignments outrank open ones,
+                                        // then CompletedDate descending; open ones
+                                        // rank by AssignedDate descending. NEVER by
+                                        // DueDate - that is a FUTURE date, so a
+                                        // freshly created, still-pending assignment
+                                        // with a distant deadline would outrank the
+                                        // review that actually completed today and
+                                        // silently block a legitimate sign-off.
+                                        latest:
+                                            If(
+                                                CountRows(Filter(mine, IsComplete)) > 0,
+                                                First(
+                                                    Sort(
+                                                        Filter(mine, IsComplete),
+                                                        CompletedDate,
+                                                        SortOrder.Descending
+                                                    )
+                                                ),
+                                                First(
+                                                    Sort(
+                                                        Filter(mine, !IsComplete),
+                                                        AssignedDate,
+                                                        SortOrder.Descending
+                                                    )
+                                                )
+                                            )
+                                    },
+                                    Patch(
+                                        d,
+                                        {
+                                            IsReady: IsReadyStatus(d.StatusName),
+                                            DueBand: DueBandLabel(d.DueDay, d.StatusName, varTodayDay),
+                                            EffectiveTargetDay: Coalesce(d.TargetDay, varProgrammeTarget),
+                                            LatestAssignmentID: latest.AssignmentID,
+                                            LatestReviewApproved:
+                                                If(
+                                                    IsBlank(latest.AssignmentID),
+                                                    false,
+                                                    latest.IsComplete && latest.Outcome = "Approved"
+                                                )
+                                        }
+                                    )
+                                )
+                            )
+                        )
+                    );
+
+                    // NOTE: the reviewer's comments are deliberately NOT carried
+                    // here. contract.guardDefinitions.reviewerCommentsPresent
+                    // requires the justification to be supplied WITH the
+                    // rejection; an approving comment from an earlier review
+                    // round must never stand in for one, so there is nothing for
+                    // a caller to accidentally reach for.
+
+                    Set(varTotalDocs, CountRows(colScorecard));
+                    Set(varReadyDocs, CountRows(Filter(colScorecard, IsReady)));
+
+                    // ReadinessPercent() returns Blank() when the denominator is
+                    // 0, which the gauge renders as N/A. No division can occur
+                    // here with a zero denominator.
+                    Set(varOverallReadiness, ReadinessPercent(varReadyDocs, varTotalDocs));
+
+                    ClearCollect(
+                        colModuleReadiness,
+                        ForAll(
+                            Sort(colModules, SortIndex, SortOrder.Ascending) As m,
+                            With(
+                                { docs: Filter(colScorecard, ModuleName = m.ModuleName) },
+                                With(
+                                    {
+                                        total: CountRows(docs),
+                                        ready: CountRows(Filter(docs, IsReady)),
+                                        earliest:
+                                            First(
+                                                Sort(
+                                                    Filter(docs, !IsBlank(EffectiveTargetDay)),
+                                                    EffectiveTargetDay,
+                                                    SortOrder.Ascending
+                                                )
+                                            ).EffectiveTargetDay
+                                    },
+                                    {
+                                        ModuleName: m.ModuleName,
+                                        ModuleCaption: m.ModuleCaption,
+                                        SortIndex: m.SortIndex,
+                                        TotalCount: total,
+                                        ApprovedCount: ready,
+                                        // contract.readinessScoring
+                                        // .emptyModuleBehaviour = notApplicable.
+                                        // A module with no documents is neither
+                                        // 0% nor 100%.
+                                        IsApplicable: total > 0,
+                                        ReadinessPct: ReadinessPercent(ready, total),
+                                        EarliestTargetDay: earliest,
+                                        DaysToTarget:
+                                            If(
+                                                IsBlank(earliest),
+                                                Blank(),
+                                                DateDiff(varTodayDay, earliest, TimeUnit.Days)
+                                            )
+                                    }
+                                )
+                            )
+                        )
+                    );
+
+                    Set(varScorecardRefreshedAt, Now());
+                    Set(varScorecardLoaded, true)
+
+        # ------------------------------------------------------------------
+        # First load. Waits for the role, because the projection depends on it.
+        # ------------------------------------------------------------------
+        - scBootTimer As timer:
+            Properties:
+                X: =0
+                Y: =0
+                Width: =1
+                Height: =1
+                Visible: =false
+                Duration: =50
+                Repeat: =false
+                AutoStart: =true
+                Start: |-
+                    =Active && varAppReady && varUserRoleResolved && !varScorecardLoaded
+                OnTimerEnd: =Select(scLoadWorker)
+
+        # ------------------------------------------------------------------
+        # Auto-refresh: contract.performanceTargets.galleryRefreshSeconds = 30.
+        # Only the visible screen's instance ticks, so the refresh follows the
+        # user instead of staying behind on the Dashboard.
+        # ------------------------------------------------------------------
+        - scRefreshTimer As timer:
+            Properties:
+                X: =0
+                Y: =0
+                Width: =1
+                Height: =1
+                Visible: =false
+                Duration: =RefreshMs
+                Repeat: =true
+                AutoStart: =true
+                Start: =Active && varScorecardLoaded
+                OnTimerEnd: |-
+                    =// Refresh() invalidates the connector cache; the worker then
+                    // re-reads. If a refresh has not landed by the time the read
+                    // runs, the next 30 second tick corrects it - the collections
+                    // are rebuilt from scratch every time, never patched forward.
+                    Concurrent(
+                        Refresh(DocumentRegistry),
+                        If(RoleCanReadReviewAssignments(varUserRole), Refresh(ReviewAssignments))
+                    );
+                    Select(scLoadWorker)

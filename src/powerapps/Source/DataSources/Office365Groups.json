@@ -1,0 +1,17 @@
+{
+  "$comment": "Office 365 Groups connector data source. Used by Dashboard.fx.yaml (tmrBootstrap) to resolve the signed-in user's role from Entra group membership: ListGroups resolves each contract.roles[].entraGroup display name to a group id, then ListGroupMembers tests whether the signed-in user is in it. Read-only use; the app never creates, joins or leaves a group. See src/powerapps/README.md, 'How role resolution works', for the security-group caveat and the Graph-backed alternative.",
+  "ContractVersion": "2.0.0",
+  "DataSources": [
+    {
+      "Type": "OpenApiConnector",
+      "Name": "Office365Groups",
+      "ServiceKind": "Office365Groups",
+      "ApiId": "/providers/microsoft.powerapps/apis/shared_office365groups",
+      "ApiTier": "Standard",
+      "OperationsUsed": [
+        "ListGroups",
+        "ListGroupMembers"
+      ]
+    }
+  ]
+}

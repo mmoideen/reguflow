@@ -1,0 +1,133 @@
+{
+  "type": "AdaptiveCard",
+  "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+  "version": "1.4",
+  "speak": "You have ReguFlow documents that are due or overdue.",
+  "body": [
+    {
+      "type": "Container",
+      "style": "attention",
+      "bleed": true,
+      "items": [
+        {
+          "type": "TextBlock",
+          "text": "ReguFlow - documents needing your attention",
+          "weight": "Bolder",
+          "size": "Medium",
+          "wrap": true
+        },
+        {
+          "type": "TextBlock",
+          "text": "Daily submission readiness reminder",
+          "isSubtle": true,
+          "spacing": "None",
+          "wrap": true
+        }
+      ]
+    },
+    {
+      "type": "TextBlock",
+      "text": "Hello Jane Doe,",
+      "wrap": true,
+      "spacing": "Medium"
+    },
+    {
+      "type": "FactSet",
+      "facts": [
+        {
+          "title": "Documents",
+          "value": "3"
+        },
+        {
+          "title": "Highest escalation tier",
+          "value": "2 - Director escalation"
+        },
+        {
+          "title": "Most overdue",
+          "value": "96 hours"
+        },
+        {
+          "title": "Reminder date",
+          "value": "2026-08-28 (America/New_York)"
+        }
+      ]
+    },
+    {
+      "type": "TextBlock",
+      "text": "Your documents",
+      "weight": "Bolder",
+      "spacing": "Medium",
+      "wrap": true
+    },
+    {
+      "type": "Container",
+      "items": [
+        {
+          "type": "ColumnSet",
+          "separator": true,
+          "selectAction": {
+            "type": "Action.OpenUrl",
+            "url": "https://contoso.sharepoint.com/sites/ReguFlow/eCTDDocuments/REG-2026-0001.docx"
+          },
+          "columns": [
+            {
+              "type": "Column",
+              "width": "stretch",
+              "items": [
+                {
+                  "type": "TextBlock",
+                  "text": "**REG-2026-0001** - Clinical Overview",
+                  "wrap": true
+                },
+                {
+                  "type": "TextBlock",
+                  "text": "Module 2 - 2.5 - due 2026-08-24 - status In Review",
+                  "isSubtle": true,
+                  "spacing": "None",
+                  "wrap": true
+                }
+              ]
+            },
+            {
+              "type": "Column",
+              "width": "auto",
+              "items": [
+                {
+                  "type": "TextBlock",
+                  "text": "96h overdue",
+                  "weight": "Bolder",
+                  "color": "Warning",
+                  "horizontalAlignment": "Right",
+                  "wrap": true
+                },
+                {
+                  "type": "TextBlock",
+                  "text": "Tier 2",
+                  "isSubtle": true,
+                  "spacing": "None",
+                  "horizontalAlignment": "Right",
+                  "wrap": true
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "TextBlock",
+      "text": "Tier 1 is an owner reminder, tier 2 also notifies the Regulatory Director and the Regulatory Affairs channel, tier 3 also emails your manager. You will not be reminded again at the same tier.",
+      "isSubtle": true,
+      "wrap": true,
+      "size": "Small",
+      "spacing": "Medium"
+    }
+  ],
+  "actions": [
+    {
+      "type": "Action.OpenUrl",
+      "title": "Open ReguFlow registry",
+      "url": "https://apps.powerapps.com/play/e/default-contoso/a/reguflow-registry"
+    }
+  ]
+}

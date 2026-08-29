@@ -1,0 +1,61 @@
+{
+  "$schema": "https://developer.microsoft.com/en-us/json-schemas/teams/v1.17/MicrosoftTeams.schema.json",
+  "manifestVersion": "1.17",
+  "version": "1.0.0",
+  "id": "af97b401-f029-43ff-9521-68d357665dad",
+  "developer": {
+    "name": "Contoso Therapeutics IT",
+    "websiteUrl": "https://contoso.com/reguflow",
+    "privacyUrl": "https://contoso.com/reguflow/privacy",
+    "termsOfUseUrl": "https://contoso.com/reguflow/terms"
+  },
+  "name": {
+    "short": "ReguFlow",
+    "full": "ReguFlow Regulatory Submission Readiness Tracker"
+  },
+  "description": {
+    "short": "Regulatory submission readiness tracking for eCTD modules.",
+    "full": "ReguFlow gives regulatory affairs teams one auditable view of eCTD submission readiness. Every Module 1 to Module 5 document is tracked with its owner, status, due date, reviewer, and link to the controlled file in SharePoint. Regulatory associates work their documents from a searchable registry; reviewers work a Kanban queue colour-coded by due date; directors and executives read a live scorecard showing overall readiness, per-module progress, critical-path alerts, and the top overdue documents. A daily Power Automate flow sends Teams adaptive cards to document owners and escalates in tiers: the owner first, the regulatory director after 48 hours overdue, and the owner's manager after seven days. Every status change, owner reassignment, reviewer change, and escalation is written to an append-only audit log retained for seven years. ReguFlow runs entirely on SharePoint Online, Power Apps, and Power Automate inside the existing Microsoft 365 tenant: no new infrastructure, no new vendor, and no submission content leaves the tenant boundary."
+  },
+  "icons": {
+    "color": "color.png",
+    "outline": "outline.png"
+  },
+  "accentColor": "#1F3A5F",
+  "staticTabs": [
+    {
+      "entityId": "reguflow.personal",
+      "name": "ReguFlow",
+      "contentUrl": "https://apps.powerapps.com/play/e/${TEAMS_ENV_ID}/a/${TEAMS_APP_ID}?tenantId=${TEAMS_TENANT_ID}&source=teamstab&hidenavbar=true",
+      "websiteUrl": "https://apps.powerapps.com/play/e/${TEAMS_ENV_ID}/a/${TEAMS_APP_ID}?tenantId=${TEAMS_TENANT_ID}",
+      "scopes": [
+        "personal"
+      ]
+    }
+  ],
+  "configurableTabs": [
+    {
+      "configurationUrl": "https://apps.powerapps.com/play/e/${TEAMS_ENV_ID}/a/${TEAMS_APP_ID}?tenantId=${TEAMS_TENANT_ID}&source=teamstabconfig&teamsTabConfig=true",
+      "canUpdateConfiguration": true,
+      "scopes": [
+        "team"
+      ],
+      "context": [
+        "channelTab"
+      ]
+    }
+  ],
+  "permissions": [
+    "identity"
+  ],
+  "validDomains": [
+    "apps.powerapps.com",
+    "contoso.sharepoint.com"
+  ],
+  "webApplicationInfo": {
+    "id": "00000000-0000-0000-0000-000000000000",
+    "resource": "api://apps.powerapps.com/00000000-0000-0000-0000-000000000000"
+  },
+  "showLoadingIndicator": false,
+  "isFullScreen": false
+}

@@ -1,0 +1,61 @@
+# =============================================================================
+# StatusBadge - reusable status pill (PRD 6.2)
+#
+# Takes a status string and returns the right fill and text colour. The colour
+# mapping itself lives in StatusFill() / StatusTextColor() in App.fx.yaml so
+# that this component, DocumentCard, the Registry rows and the Kanban columns
+# all read from one table. AccessAppScope must stay true for those functions to
+# be in scope inside a component.
+#
+# PRD 6.2 mapping: gray Draft, blue In Review, orange QC Pending, green
+# Approved, purple Submitted, red Rejected.
+# =============================================================================
+StatusBadge As component:
+    CustomProperties:
+        Status:
+            PropertyKind: Input
+            DisplayName: Status
+            Description: One of the contract Status choices - Draft, In Review, QC Pending, Approved, Submitted, Rejected.
+            DataType: Text
+        BadgeFill:
+            PropertyKind: Output
+            DisplayName: Badge fill
+            Description: The pill background colour for the supplied status.
+            DataType: Color
+        BadgeTextColor:
+            PropertyKind: Output
+            DisplayName: Badge text colour
+            Description: The label colour that meets 4.5 to 1 contrast against BadgeFill.
+            DataType: Color
+
+    Properties:
+        Width: =104
+        Height: =26
+        AccessAppScope: =true
+        Status: ="Draft"
+        BadgeFill: =StatusFill(Status)
+        BadgeTextColor: =StatusTextColor(Status)
+
+    Children:
+        - badgePill As rectangle:
+            Properties:
+                X: =0
+                Y: =0
+                Width: =Parent.Width
+                Height: =Parent.Height
+                Fill: =StatusFill(Status)
+
+        - badgeLabel As label:
+            Properties:
+                X: =0
+                Y: =0
+                Width: =Parent.Width
+                Height: =Parent.Height
+                Align: =Align.Center
+                VerticalAlign: =VerticalAlign.Middle
+                Size: =9
+                FontWeight: =FontWeight.Semibold
+                Color: =StatusTextColor(Status)
+                Text: =Coalesce(Status, "Unknown")
+                AccessibleLabel: |-
+                    ="Status " & Coalesce(Status, "unknown")

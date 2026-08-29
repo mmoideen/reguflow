@@ -1,0 +1,863 @@
+{
+  "schemaVersion": "1.0.0.0",
+  "name": "ReguFlow-AuditLogger",
+  "properties": {
+    "displayName": "ReguFlow - Audit Logger",
+    "description": "PRD 3.3.4 / 3.2.6 and NFR 8.5. Writes one Audit Log row per changed field for every column named in contract auditing.trackedFields (Status, Owner, Reviewer, DueDate, eCTDModule, SharePointDocumentLink, ApprovalDate, Comments). AUDIT ERASURE FIX (security C1 / runtime R-H3): the diff is computed entirely INSIDE ONE READ of the SharePoint versions collection - versions[i] against versions[i+1] - instead of diffing the trigger snapshot (taken at poll time) against a version read live at run time. Those were two different instants, so two saves inside one 60 second poll window produced an empty diff and ZERO audit rows while the run still reported Succeeded. The flow now walks EVERY version transition that has not yet been audited and emits a row per changed field per transition, so a coalesced poll can never swallow a change. The lower bound of the walk is the durable SystemState row 'AuditedVersion|<itemId>' (contract lists[SystemState]); with no marker yet, the walk falls back to the trigger's own {OData__UIVersionString} so at minimum the transition the trigger fired for is audited. Each version carries its own Editor, so the ACTOR is the person who made that specific change rather than whoever happens to have edited the item last. Person values are rendered as the UPN first (contract auditing.personRendering = 'upn'); a display name is neither unique nor stable across seven years. FAILURE HANDLING (security H3): handled failures are collected, emailed to itAdminEmail, and the run is then terminated as Failed so a monitor can see that the compliance record is incomplete - the previous behaviour of always reporting Succeeded made an audit outage silent and permanent. SHADOW COLUMNS: when the current version's Owner/Reviewer no longer matches OwnerEmailText/ReviewerEmailText the flow patches the text shadows so the canvas app's delegable filters stay correct. ESCALATION RESET (runtime R-C1): when a walked transition lands ON a status in contract statusMachine.escalationResetStatuses and the row still carries a non-zero EscalationLevel, the level is reset to 0 and LastReminderSent cleared. The canvas app resets it on its own transitions, but client-side is not enforcement - a Regulatory Associate holds Contribute on the Document Registry and can set Status straight from the SharePoint list UI or the API, bypassing every Power Fx formula, and the document is then permanently degraded: its next overdue episode skips the tier 1 owner reminder, or if it had reached tier 3 it never notifies again. DailyReminder cannot enforce it because its filter excludes ready statuses and it never sees the transition; this flow sees every write. The reset emits NO audit row - EscalationLevel is not one of the eight auditing.trackedFields and system bookkeeping does not belong in a 7 year submission record - and it cannot cost an audit row, because it sits in its own Try/Catch feeding the FailureLog. Both of these registry patches produce an extra version whose only change is an untracked column, and the watermark records the version read at the START of the run, so the next run walks that bookkeeping version, finds nothing to write and stops: each converges after a single additional run.",
+    "state": "Started",
+    "connectionReferences": {
+      "shared_sharepointonline": {
+        "connectionName": "shared-sharepointonl-reguflow-sharepoint",
+        "source": "Embedded",
+        "id": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+        "tier": "NotSpecified"
+      },
+      "shared_office365": {
+        "connectionName": "shared-office365-reguflow-outlook",
+        "source": "Embedded",
+        "id": "/providers/Microsoft.PowerApps/apis/shared_office365",
+        "tier": "NotSpecified"
+      }
+    },
+    "definition": {
+      "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+      "contentVersion": "1.0.0.0",
+      "parameters": {
+        "$connections": { "type": "Object", "defaultValue": {} },
+        "$authentication": { "type": "SecureObject", "defaultValue": {} },
+        "spSiteUrl": {
+          "type": "String",
+          "defaultValue": "https://contoso.sharepoint.com/sites/ReguFlow",
+          "metadata": { "description": "Absolute URL of the ReguFlow SharePoint site." }
+        },
+        "documentRegistryList": {
+          "type": "String",
+          "defaultValue": "Document Registry",
+          "metadata": { "description": "Contract lists[DocumentRegistry].title. Used verbatim in the _api getbytitle() REST path, so it must be the list TITLE, not a GUID." }
+        },
+        "auditLogList": {
+          "type": "String",
+          "defaultValue": "Audit Log",
+          "metadata": { "description": "Contract lists[AuditLog].title." }
+        },
+        "systemStateList": {
+          "type": "String",
+          "defaultValue": "ReguFlow System State",
+          "metadata": { "description": "Contract lists[SystemState].title. Holds the 'AuditedVersion|<itemId>' watermark that bounds the version walk." }
+        },
+        "serviceAccountEmail": {
+          "type": "String",
+          "defaultValue": "svc-reguflow@contoso.com",
+          "metadata": { "description": "Fallback ActorUser when a version's Editor cannot be resolved. ActorUser is a required column." }
+        },
+        "itAdminEmail": {
+          "type": "String",
+          "defaultValue": "it-admins@contoso.com",
+          "metadata": { "description": "Contract roles.ITAdmins. Told whenever an audit row could not be written, because a silently incomplete audit log is a compliance failure, not a warning." }
+        },
+        "valueMaxLength": {
+          "type": "Int",
+          "defaultValue": 255,
+          "metadata": { "description": "Contract auditing.valueMaxLength. OldValue / NewValue are truncated to this length; SharePoint rejects an over-long write outright, so a truncated record beats no record." }
+        },
+        "documentIdMaxLength": {
+          "type": "Int",
+          "defaultValue": 16,
+          "metadata": { "description": "Contract lists[AuditLog].DocumentIDText.maxLength." }
+        },
+        "versionWalkLimit": {
+          "type": "Int",
+          "defaultValue": 20,
+          "metadata": { "description": "How many versions are read in the single versions call. It bounds how far back a coalesced poll can be reconciled; 20 covers any realistic burst inside one 60 second poll window while keeping the REST payload small." }
+        }
+      },
+      "triggers": {
+        "When_an_item_is_created_or_modified": {
+          "type": "OpenApiConnection",
+          "description": "Deliberately UNFILTERED. Unlike the other registry-triggered flows this one has no service account exclusion, because the approval flow's own status transitions are exactly the kind of regulated change that must appear in a 7 year audit trail. The flow does write to Document Registry in one narrow case (keeping OwnerEmailText / ReviewerEmailText in step with the person columns), which re-triggers it once; that follow-up run sees no tracked-field change and no shadow-column drift, writes nothing, and stops. The version walk makes the trigger's own 1 minute polling coalescence harmless: every unaudited version transition is replayed from the versions collection, not just the one the poll happened to observe.",
+          "recurrence": { "frequency": "Minute", "interval": 1 },
+          "splitOn": "@triggerOutputs()?['body/value']",
+          "inputs": {
+            "host": {
+              "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+              "connectionName": "shared_sharepointonline",
+              "operationId": "GetOnUpdatedItems"
+            },
+            "parameters": {
+              "dataset": "@parameters('spSiteUrl')",
+              "table": "@parameters('documentRegistryList')"
+            },
+            "authentication": "@parameters('$authentication')"
+          }
+        }
+      },
+      "actions": {
+        "Initialize_FailureLog": {
+          "type": "InitializeVariable",
+          "runAfter": {},
+          "inputs": { "variables": [{ "name": "FailureLog", "type": "array", "value": [] }] }
+        },
+        "Initialize_RowsWritten": {
+          "type": "InitializeVariable",
+          "runAfter": { "Initialize_FailureLog": ["Succeeded"] },
+          "inputs": { "variables": [{ "name": "RowsWritten", "type": "integer", "value": 0 }] }
+        },
+        "Initialize_ResetEscalation": {
+          "type": "InitializeVariable",
+          "description": "Set by the version walk when a transition lands ON a status in contract statusMachine.escalationResetStatuses. It is the server-side half of the escalation reset: the app resets EscalationLevel on its own transitions, but an Associate holds Contribute on the Document Registry and can set Status straight from the SharePoint list UI or the API, bypassing every Power Fx formula. This flow sees that write too.",
+          "runAfter": { "Initialize_RowsWritten": ["Succeeded"] },
+          "inputs": { "variables": [{ "name": "ResetEscalation", "type": "boolean", "value": false }] }
+        },
+        "Compose_service_account": {
+          "type": "Compose",
+          "description": "FAIL CLOSED. Every service-account comparison in the ReguFlow flows is driven by this parameter. An empty value would silently make those comparisons compare against nothing, so it is checked once here and the run stops with an explicit error rather than degrading in the dark.",
+          "runAfter": { "Initialize_ResetEscalation": ["Succeeded"] },
+          "inputs": "@toLower(trim(coalesce(parameters('serviceAccountEmail'), '')))"
+        },
+        "Condition_service_account_missing": {
+          "type": "If",
+          "runAfter": { "Compose_service_account": ["Succeeded"] },
+          "expression": {
+            "and": [{ "equals": ["@empty(outputs('Compose_service_account'))", true] }]
+          },
+          "actions": {
+            "Terminate_service_account_missing": {
+              "type": "Terminate",
+              "runAfter": {},
+              "inputs": {
+                "runStatus": "Failed",
+                "runError": {
+                  "code": "ReguFlowServiceAccountNotConfigured",
+                  "message": "The serviceAccountEmail parameter is empty. The Audit Logger will not run with an unconfigured service identity, because the fallback ActorUser and every sibling flow's loop guard depend on it."
+                }
+              }
+            }
+          },
+          "else": { "actions": {} }
+        },
+        "Try_diff": {
+          "type": "Scope",
+          "runAfter": { "Condition_service_account_missing": ["Succeeded"] },
+          "actions": {
+            "Get_item_versions": {
+              "type": "OpenApiConnection",
+              "description": "THE single read. Every old and new value in this run comes out of this one payload, so the two sides of every diff are consistent with each other by construction. odata=nometadata strips the __metadata envelope so fields come back under their plain internal names. The collection is returned newest first.",
+              "runAfter": {},
+              "inputs": {
+                "host": {
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+                  "connectionName": "shared_sharepointonline",
+                  "operationId": "HttpRequest"
+                },
+                "parameters": {
+                  "dataset": "@parameters('spSiteUrl')",
+                  "parameters/method": "GET",
+                  "parameters/uri": "_api/web/lists/getbytitle('@{parameters('documentRegistryList')}')/items(@{triggerOutputs()?['body/ID']})/versions?$top=@{parameters('versionWalkLimit')}",
+                  "parameters/headers": {
+                    "Accept": "application/json;odata=nometadata"
+                  }
+                },
+                "authentication": "@parameters('$authentication')"
+              }
+            },
+            "Compose_versions": {
+              "type": "Compose",
+              "runAfter": { "Get_item_versions": ["Succeeded"] },
+              "inputs": "@coalesce(body('Get_item_versions')?['value'], json('[]'))"
+            },
+            "Compose_current_version": {
+              "type": "Compose",
+              "runAfter": { "Compose_versions": ["Succeeded"] },
+              "inputs": "@first(outputs('Compose_versions'))"
+            },
+            "Compose_document_id_text": {
+              "type": "Compose",
+              "description": "Contract lists[AuditLog].DocumentIDText is required and indexed: the denormalised DocumentID so an audit row still names its subject after the registry row is deleted (runtime R-M9).",
+              "runAfter": { "Compose_current_version": ["Succeeded"] },
+              "inputs": "@take(string(coalesce(outputs('Compose_current_version')?['DocumentID'], triggerOutputs()?['body/DocumentID'], 'unknown')), parameters('documentIdMaxLength'))"
+            },
+            "Condition_is_first_version": {
+              "type": "If",
+              "description": "Fewer than two versions means this is the creation of the item, not an edit. There is nothing to diff against, so a single DocumentCreated row is written instead of eight spurious change rows.",
+              "runAfter": { "Compose_document_id_text": ["Succeeded"] },
+              "expression": {
+                "and": [{ "less": ["@length(outputs('Compose_versions'))", 2] }]
+              },
+              "actions": {
+                "Try_write_creation_row": {
+                  "type": "Scope",
+                  "runAfter": {},
+                  "actions": {
+                    "Create_document_created_row": {
+                      "type": "OpenApiConnection",
+                      "runAfter": {},
+                      "inputs": {
+                        "host": {
+                          "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+                          "connectionName": "shared_sharepointonline",
+                          "operationId": "PostItem"
+                        },
+                        "parameters": {
+                          "dataset": "@parameters('spSiteUrl')",
+                          "table": "@parameters('auditLogList')",
+                          "item/EventTimestamp": "@{formatDateTime(coalesce(outputs('Compose_current_version')?['Modified'], outputs('Compose_current_version')?['Created'], triggerOutputs()?['body/Modified'], utcNow()), 'yyyy-MM-ddTHH:mm:ssZ')}",
+                          "item/ActorUserClaims": "@{coalesce(outputs('Compose_current_version')?['Editor']?['Email'], outputs('Compose_current_version')?['Editor']?['UserName'], triggerOutputs()?['body/Editor/Claims'], triggerOutputs()?['body/Editor/Email'], parameters('serviceAccountEmail'))}",
+                          "item/Action/Value": "DocumentCreated",
+                          "item/RegistryDocumentIDId": "@triggerOutputs()?['body/ID']",
+                          "item/DocumentIDText": "@{outputs('Compose_document_id_text')}",
+                          "item/OldValue": "",
+                          "item/NewValue": "@{take(concat('Status=', string(coalesce(outputs('Compose_current_version')?['Status'], '')), '; Owner=', string(coalesce(outputs('Compose_current_version')?['Owner']?['Email'], outputs('Compose_current_version')?['Owner']?['UserName'], outputs('Compose_current_version')?['OwnerEmailText'], '')), '; Reviewer=', string(coalesce(outputs('Compose_current_version')?['Reviewer']?['Email'], outputs('Compose_current_version')?['Reviewer']?['UserName'], outputs('Compose_current_version')?['ReviewerEmailText'], '')), '; Module=', string(coalesce(outputs('Compose_current_version')?['eCTDModule'], ''))), parameters('valueMaxLength'))}"
+                        },
+                        "authentication": "@parameters('$authentication')"
+                      }
+                    }
+                  }
+                },
+                "Catch_write_creation_row": {
+                  "type": "Scope",
+                  "runAfter": { "Try_write_creation_row": ["Failed", "TimedOut"] },
+                  "actions": {
+                    "Compose_creation_row_failure": {
+                      "type": "Compose",
+                      "runAfter": {},
+                      "inputs": {
+                        "stage": "Create_document_created_row",
+                        "itemId": "@triggerOutputs()?['body/ID']",
+                        "documentId": "@outputs('Compose_document_id_text')",
+                        "detail": "@result('Try_write_creation_row')"
+                      }
+                    },
+                    "Append_creation_row_failure": {
+                      "type": "AppendToArrayVariable",
+                      "runAfter": { "Compose_creation_row_failure": ["Succeeded"] },
+                      "inputs": {
+                        "name": "FailureLog",
+                        "value": "@outputs('Compose_creation_row_failure')"
+                      }
+                    }
+                  }
+                }
+              },
+              "else": {
+                "actions": {
+                  "Compose_state_key": {
+                    "type": "Compose",
+                    "runAfter": {},
+                    "inputs": "@concat('AuditedVersion|', string(triggerOutputs()?['body/ID']))"
+                  },
+                  "Get_audit_state": {
+                    "type": "OpenApiConnection",
+                    "description": "The watermark of the newest version already audited for this item. StateKey is indexed and unique (contract lists[SystemState]), so this is an index-served single-row read.",
+                    "runAfter": { "Compose_state_key": ["Succeeded"] },
+                    "inputs": {
+                      "host": {
+                        "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+                        "connectionName": "shared_sharepointonline",
+                        "operationId": "GetItems"
+                      },
+                      "parameters": {
+                        "dataset": "@parameters('spSiteUrl')",
+                        "table": "@parameters('systemStateList')",
+                        "$filter": "StateKey eq '@{outputs('Compose_state_key')}'",
+                        "$top": 1
+                      },
+                      "authentication": "@parameters('$authentication')"
+                    }
+                  },
+                  "Compose_last_audited_version_id": {
+                    "type": "Compose",
+                    "description": "VersionId is SharePoint's monotonically increasing internal version number (512, 1024, 1536 ...). Comparing it numerically avoids having to locate a label's position in the array, which the expression language cannot do for arrays.",
+                    "runAfter": { "Get_audit_state": ["Succeeded"] },
+                    "inputs": "@if(empty(body('Get_audit_state')?['value']), 0, int(coalesce(first(body('Get_audit_state')?['value'])?['StateValue'], '0')))"
+                  },
+                  "Compose_trigger_version_label": {
+                    "type": "Compose",
+                    "description": "The version the trigger snapshot was taken at. Used as the lower bound the first time an item is audited, so that even with no watermark the transition the trigger actually fired for is never skipped.",
+                    "runAfter": { "Compose_last_audited_version_id": ["Succeeded"] },
+                    "inputs": "@string(coalesce(triggerOutputs()?['body/{OData__UIVersionString}'], triggerOutputs()?['body/OData__UIVersionString'], ''))"
+                  },
+                  "Filter_trigger_version": {
+                    "type": "Query",
+                    "runAfter": { "Compose_trigger_version_label": ["Succeeded"] },
+                    "inputs": {
+                      "from": "@outputs('Compose_versions')",
+                      "where": "@and(not(empty(outputs('Compose_trigger_version_label'))), equals(string(coalesce(item()?['VersionLabel'], '')), outputs('Compose_trigger_version_label')))"
+                    }
+                  },
+                  "Compose_min_version_id_to_audit": {
+                    "type": "Compose",
+                    "description": "With a watermark: everything strictly newer than it. Without one: everything from the trigger's own version upward, which is the transition INTO the snapshot the poll observed. With neither: the current version alone.",
+                    "runAfter": { "Filter_trigger_version": ["Succeeded"] },
+                    "inputs": "@if(greater(outputs('Compose_last_audited_version_id'), 0), add(outputs('Compose_last_audited_version_id'), 1), if(empty(body('Filter_trigger_version')), int(coalesce(outputs('Compose_current_version')?['VersionId'], 0)), int(coalesce(first(body('Filter_trigger_version'))?['VersionId'], 0))))"
+                  },
+                  "Filter_versions_to_audit": {
+                    "type": "Query",
+                    "runAfter": { "Compose_min_version_id_to_audit": ["Succeeded"] },
+                    "inputs": {
+                      "from": "@outputs('Compose_versions')",
+                      "where": "@greaterOrEquals(int(coalesce(item()?['VersionId'], 0)), outputs('Compose_min_version_id_to_audit'))"
+                    }
+                  },
+                  "Compose_transition_indices": {
+                    "type": "Compose",
+                    "description": "One index per version transition still to be audited, capped so that index+1 always exists inside the window that was read. reverse() makes the walk chronological, so the audit rows land oldest change first.",
+                    "runAfter": { "Filter_versions_to_audit": ["Succeeded"] },
+                    "inputs": "@reverse(take(range(0, sub(length(outputs('Compose_versions')), 1)), min(length(body('Filter_versions_to_audit')), sub(length(outputs('Compose_versions')), 1))))"
+                  },
+                  "Apply_to_each_transition": {
+                    "type": "Foreach",
+                    "description": "Sequential so the rows land in a deterministic order and the FailureLog append is race free. Each iteration is ONE version transition: index i is the newer state, index i+1 the state immediately before it, both taken from the same read.",
+                    "runAfter": { "Compose_transition_indices": ["Succeeded"] },
+                    "foreach": "@outputs('Compose_transition_indices')",
+                    "runtimeConfiguration": { "concurrency": { "repetitions": 1 } },
+                    "actions": {
+                      "Compose_new_version": {
+                        "type": "Compose",
+                        "runAfter": {},
+                        "inputs": "@first(skip(outputs('Compose_versions'), items('Apply_to_each_transition')))"
+                      },
+                      "Compose_old_version": {
+                        "type": "Compose",
+                        "runAfter": { "Compose_new_version": ["Succeeded"] },
+                        "inputs": "@first(skip(outputs('Compose_versions'), add(items('Apply_to_each_transition'), 1)))"
+                      },
+                      "Compose_transition_actor": {
+                        "type": "Compose",
+                        "description": "ATTRIBUTION. The actor is the Editor recorded ON THIS VERSION, not the item's current Editor, so a later save by somebody else (or by the service account) can no longer be recorded as the author of an earlier change.",
+                        "runAfter": { "Compose_old_version": ["Succeeded"] },
+                        "inputs": "@string(coalesce(outputs('Compose_new_version')?['Editor']?['Email'], outputs('Compose_new_version')?['Editor']?['UserName'], outputs('Compose_new_version')?['Editor']?['LookupValue'], outputs('Compose_new_version')?['Editor']?['Title'], parameters('serviceAccountEmail')))"
+                      },
+                      "Compose_transition_timestamp": {
+                        "type": "Compose",
+                        "description": "Contract AuditLog.EventTimestamp is an explicit UTC event time, which is precisely why it exists as a custom column: SharePoint's Created field records when the flow ran, not when the change happened.",
+                        "runAfter": { "Compose_transition_actor": ["Succeeded"] },
+                        "inputs": "@formatDateTime(coalesce(outputs('Compose_new_version')?['Modified'], outputs('Compose_new_version')?['Created'], triggerOutputs()?['body/Modified'], utcNow()), 'yyyy-MM-ddTHH:mm:ssZ')"
+                      },
+                      "Compose_old_owner": {
+                        "type": "Compose",
+                        "description": "Contract auditing.personRendering = 'upn'. The UPN is resolved FIRST from the person accessors, then from the OwnerEmailText shadow column, and only then from the display name, which is neither unique nor stable over a seven year retention.",
+                        "runAfter": { "Compose_transition_timestamp": ["Succeeded"] },
+                        "inputs": "@string(coalesce(outputs('Compose_old_version')?['Owner']?['Email'], outputs('Compose_old_version')?['Owner']?['UserName'], outputs('Compose_old_version')?['OwnerEmailText'], outputs('Compose_old_version')?['Owner']?['LookupValue'], outputs('Compose_old_version')?['Owner']?['Title'], outputs('Compose_old_version')?['Owner'], ''))"
+                      },
+                      "Compose_new_owner": {
+                        "type": "Compose",
+                        "runAfter": { "Compose_old_owner": ["Succeeded"] },
+                        "inputs": "@string(coalesce(outputs('Compose_new_version')?['Owner']?['Email'], outputs('Compose_new_version')?['Owner']?['UserName'], outputs('Compose_new_version')?['OwnerEmailText'], outputs('Compose_new_version')?['Owner']?['LookupValue'], outputs('Compose_new_version')?['Owner']?['Title'], outputs('Compose_new_version')?['Owner'], ''))"
+                      },
+                      "Compose_old_reviewer": {
+                        "type": "Compose",
+                        "runAfter": { "Compose_new_owner": ["Succeeded"] },
+                        "inputs": "@string(coalesce(outputs('Compose_old_version')?['Reviewer']?['Email'], outputs('Compose_old_version')?['Reviewer']?['UserName'], outputs('Compose_old_version')?['ReviewerEmailText'], outputs('Compose_old_version')?['Reviewer']?['LookupValue'], outputs('Compose_old_version')?['Reviewer']?['Title'], outputs('Compose_old_version')?['Reviewer'], ''))"
+                      },
+                      "Compose_new_reviewer": {
+                        "type": "Compose",
+                        "runAfter": { "Compose_old_reviewer": ["Succeeded"] },
+                        "inputs": "@string(coalesce(outputs('Compose_new_version')?['Reviewer']?['Email'], outputs('Compose_new_version')?['Reviewer']?['UserName'], outputs('Compose_new_version')?['ReviewerEmailText'], outputs('Compose_new_version')?['Reviewer']?['LookupValue'], outputs('Compose_new_version')?['Reviewer']?['Title'], outputs('Compose_new_version')?['Reviewer'], ''))"
+                      },
+                      "Compose_old_due_date": {
+                        "type": "Compose",
+                        "description": "The 1900-01-01 sentinel keeps formatDateTime supplied with a parseable value in every branch, avoiding a null-argument error on items that have never had the field set. It is mapped back to an empty string immediately.",
+                        "runAfter": { "Compose_new_reviewer": ["Succeeded"] },
+                        "inputs": "@if(equals(formatDateTime(coalesce(outputs('Compose_old_version')?['DueDate'], '1900-01-01T00:00:00Z'), 'yyyy-MM-dd'), '1900-01-01'), '', formatDateTime(coalesce(outputs('Compose_old_version')?['DueDate'], '1900-01-01T00:00:00Z'), 'yyyy-MM-dd'))"
+                      },
+                      "Compose_new_due_date": {
+                        "type": "Compose",
+                        "runAfter": { "Compose_old_due_date": ["Succeeded"] },
+                        "inputs": "@if(equals(formatDateTime(coalesce(outputs('Compose_new_version')?['DueDate'], '1900-01-01T00:00:00Z'), 'yyyy-MM-dd'), '1900-01-01'), '', formatDateTime(coalesce(outputs('Compose_new_version')?['DueDate'], '1900-01-01T00:00:00Z'), 'yyyy-MM-dd'))"
+                      },
+                      "Compose_old_approval_date": {
+                        "type": "Compose",
+                        "runAfter": { "Compose_new_due_date": ["Succeeded"] },
+                        "inputs": "@if(equals(formatDateTime(coalesce(outputs('Compose_old_version')?['ApprovalDate'], '1900-01-01T00:00:00Z'), 'yyyy-MM-dd'), '1900-01-01'), '', formatDateTime(coalesce(outputs('Compose_old_version')?['ApprovalDate'], '1900-01-01T00:00:00Z'), 'yyyy-MM-dd'))"
+                      },
+                      "Compose_new_approval_date": {
+                        "type": "Compose",
+                        "runAfter": { "Compose_old_approval_date": ["Succeeded"] },
+                        "inputs": "@if(equals(formatDateTime(coalesce(outputs('Compose_new_version')?['ApprovalDate'], '1900-01-01T00:00:00Z'), 'yyyy-MM-dd'), '1900-01-01'), '', formatDateTime(coalesce(outputs('Compose_new_version')?['ApprovalDate'], '1900-01-01T00:00:00Z'), 'yyyy-MM-dd'))"
+                      },
+                      "Compose_old_link": {
+                        "type": "Compose",
+                        "runAfter": { "Compose_new_approval_date": ["Succeeded"] },
+                        "inputs": "@string(coalesce(outputs('Compose_old_version')?['SharePointDocumentLink']?['Url'], outputs('Compose_old_version')?['SharePointDocumentLink'], ''))"
+                      },
+                      "Compose_new_link": {
+                        "type": "Compose",
+                        "runAfter": { "Compose_old_link": ["Succeeded"] },
+                        "inputs": "@string(coalesce(outputs('Compose_new_version')?['SharePointDocumentLink']?['Url'], outputs('Compose_new_version')?['SharePointDocumentLink'], ''))"
+                      },
+                      "Compose_field_diffs": {
+                        "type": "Compose",
+                        "description": "All eight contract auditing.trackedFields pairs, each with its own Action choice value. take(x, valueMaxLength) truncates safely to the OldValue / NewValue maximum without the out-of-range risk substring() carries. Person comparisons are case insensitive so a directory casing change is not recorded as a change of person.",
+                        "runAfter": { "Compose_new_link": ["Succeeded"] },
+                        "inputs": [
+                          {
+                            "field": "Status",
+                            "action": "StatusChange",
+                            "oldValue": "@take(string(coalesce(outputs('Compose_old_version')?['Status'], '')), parameters('valueMaxLength'))",
+                            "newValue": "@take(string(coalesce(outputs('Compose_new_version')?['Status'], '')), parameters('valueMaxLength'))",
+                            "changed": "@not(equals(string(coalesce(outputs('Compose_old_version')?['Status'], '')), string(coalesce(outputs('Compose_new_version')?['Status'], ''))))"
+                          },
+                          {
+                            "field": "Owner",
+                            "action": "OwnerChange",
+                            "oldValue": "@take(outputs('Compose_old_owner'), parameters('valueMaxLength'))",
+                            "newValue": "@take(outputs('Compose_new_owner'), parameters('valueMaxLength'))",
+                            "changed": "@not(equals(toLower(outputs('Compose_old_owner')), toLower(outputs('Compose_new_owner'))))"
+                          },
+                          {
+                            "field": "Reviewer",
+                            "action": "ReviewerChange",
+                            "oldValue": "@take(outputs('Compose_old_reviewer'), parameters('valueMaxLength'))",
+                            "newValue": "@take(outputs('Compose_new_reviewer'), parameters('valueMaxLength'))",
+                            "changed": "@not(equals(toLower(outputs('Compose_old_reviewer')), toLower(outputs('Compose_new_reviewer'))))"
+                          },
+                          {
+                            "field": "DueDate",
+                            "action": "DueDateChange",
+                            "oldValue": "@take(outputs('Compose_old_due_date'), parameters('valueMaxLength'))",
+                            "newValue": "@take(outputs('Compose_new_due_date'), parameters('valueMaxLength'))",
+                            "changed": "@not(equals(outputs('Compose_old_due_date'), outputs('Compose_new_due_date')))"
+                          },
+                          {
+                            "field": "eCTDModule",
+                            "action": "ModuleChange",
+                            "oldValue": "@take(string(coalesce(outputs('Compose_old_version')?['eCTDModule'], '')), parameters('valueMaxLength'))",
+                            "newValue": "@take(string(coalesce(outputs('Compose_new_version')?['eCTDModule'], '')), parameters('valueMaxLength'))",
+                            "changed": "@not(equals(string(coalesce(outputs('Compose_old_version')?['eCTDModule'], '')), string(coalesce(outputs('Compose_new_version')?['eCTDModule'], ''))))"
+                          },
+                          {
+                            "field": "SharePointDocumentLink",
+                            "action": "DocumentLinkChange",
+                            "oldValue": "@take(outputs('Compose_old_link'), parameters('valueMaxLength'))",
+                            "newValue": "@take(outputs('Compose_new_link'), parameters('valueMaxLength'))",
+                            "changed": "@not(equals(outputs('Compose_old_link'), outputs('Compose_new_link')))"
+                          },
+                          {
+                            "field": "ApprovalDate",
+                            "action": "ApprovalDateChange",
+                            "oldValue": "@take(outputs('Compose_old_approval_date'), parameters('valueMaxLength'))",
+                            "newValue": "@take(outputs('Compose_new_approval_date'), parameters('valueMaxLength'))",
+                            "changed": "@not(equals(outputs('Compose_old_approval_date'), outputs('Compose_new_approval_date')))"
+                          },
+                          {
+                            "field": "Comments",
+                            "action": "CommentsChange",
+                            "oldValue": "@take(string(coalesce(outputs('Compose_old_version')?['Comments'], '')), parameters('valueMaxLength'))",
+                            "newValue": "@take(string(coalesce(outputs('Compose_new_version')?['Comments'], '')), parameters('valueMaxLength'))",
+                            "changed": "@not(equals(string(coalesce(outputs('Compose_old_version')?['Comments'], '')), string(coalesce(outputs('Compose_new_version')?['Comments'], ''))))"
+                          }
+                        ]
+                      },
+                      "Filter_changed_fields": {
+                        "type": "Query",
+                        "runAfter": { "Compose_field_diffs": ["Succeeded"] },
+                        "inputs": {
+                          "from": "@outputs('Compose_field_diffs')",
+                          "where": "@equals(item()?['changed'], true)"
+                        }
+                      },
+                      "Apply_to_each_change": {
+                        "type": "Foreach",
+                        "runAfter": { "Filter_changed_fields": ["Succeeded"] },
+                        "foreach": "@body('Filter_changed_fields')",
+                        "runtimeConfiguration": { "concurrency": { "repetitions": 1 } },
+                        "actions": {
+                          "Try_write_audit_row": {
+                            "type": "Scope",
+                            "runAfter": {},
+                            "actions": {
+                              "Create_audit_row": {
+                                "type": "OpenApiConnection",
+                                "description": "RegistryDocumentID is a lookup on DocumentID, so the SharePoint connector takes the target item id in RegistryDocumentIDId; DocumentIDText carries the same value denormalised so the row survives deletion of its subject. ActorUser is a person column, written through the Claims-suffixed parameter.",
+                                "runAfter": {},
+                                "inputs": {
+                                  "host": {
+                                    "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+                                    "connectionName": "shared_sharepointonline",
+                                    "operationId": "PostItem"
+                                  },
+                                  "parameters": {
+                                    "dataset": "@parameters('spSiteUrl')",
+                                    "table": "@parameters('auditLogList')",
+                                    "item/EventTimestamp": "@{outputs('Compose_transition_timestamp')}",
+                                    "item/ActorUserClaims": "@{outputs('Compose_transition_actor')}",
+                                    "item/Action/Value": "@{items('Apply_to_each_change')?['action']}",
+                                    "item/RegistryDocumentIDId": "@triggerOutputs()?['body/ID']",
+                                    "item/DocumentIDText": "@{outputs('Compose_document_id_text')}",
+                                    "item/OldValue": "@{items('Apply_to_each_change')?['oldValue']}",
+                                    "item/NewValue": "@{items('Apply_to_each_change')?['newValue']}"
+                                  },
+                                  "authentication": "@parameters('$authentication')"
+                                }
+                              },
+                              "Increment_rows_written": {
+                                "type": "IncrementVariable",
+                                "runAfter": { "Create_audit_row": ["Succeeded"] },
+                                "inputs": { "name": "RowsWritten", "value": 1 }
+                              }
+                            }
+                          },
+                          "Catch_write_audit_row": {
+                            "type": "Scope",
+                            "description": "Per-row isolation. One rejected row is logged and the loop continues with the remaining changed fields, but the FailureLog is no longer swallowed: it fails the run and emails IT at the end.",
+                            "runAfter": { "Try_write_audit_row": ["Failed", "TimedOut"] },
+                            "actions": {
+                              "Compose_audit_row_failure": {
+                                "type": "Compose",
+                                "runAfter": {},
+                                "inputs": {
+                                  "stage": "Create_audit_row",
+                                  "itemId": "@triggerOutputs()?['body/ID']",
+                                  "documentId": "@outputs('Compose_document_id_text')",
+                                  "field": "@items('Apply_to_each_change')?['field']",
+                                  "versionLabel": "@outputs('Compose_new_version')?['VersionLabel']",
+                                  "detail": "@result('Try_write_audit_row')"
+                                }
+                              },
+                              "Append_audit_row_failure": {
+                                "type": "AppendToArrayVariable",
+                                "runAfter": { "Compose_audit_row_failure": ["Succeeded"] },
+                                "inputs": {
+                                  "name": "FailureLog",
+                                  "value": "@outputs('Compose_audit_row_failure')"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      },
+                      "Condition_transition_into_ready": {
+                        "type": "If",
+                        "description": "ESCALATION RESET, detection half (runtime R-C1). Contract statusMachine.escalationResetStatuses is [Approved, Submitted] - EscalationLevel resets on ANY ready status, not only the terminal one. This is evaluated on the SAME old-vs-new pair the audit rows were written from, so it fires for a status set directly in SharePoint exactly as it does for one set through the app. Without it, a document that was ever overdue keeps its tier through approval: its next overdue episode skips the tier 1 owner reminder and opens straight at the Regulatory Director, and one that reached tier 3 never notifies again at all - silently, with no error and nothing in run history.",
+                        "runAfter": { "Apply_to_each_change": ["Succeeded", "Failed", "TimedOut"] },
+                        "expression": {
+                          "and": [
+                            { "equals": ["@contains(createArray('Approved','Submitted'), string(coalesce(outputs('Compose_new_version')?['Status'], '')))", true] },
+                            { "equals": ["@contains(createArray('Approved','Submitted'), string(coalesce(outputs('Compose_old_version')?['Status'], '')))", false] }
+                          ]
+                        },
+                        "actions": {
+                          "Set_reset_escalation": {
+                            "type": "SetVariable",
+                            "runAfter": {},
+                            "inputs": { "name": "ResetEscalation", "value": true }
+                          }
+                        },
+                        "else": { "actions": {} }
+                      }
+                    }
+                  },
+                  "Compose_current_owner_upn": {
+                    "type": "Compose",
+                    "runAfter": { "Apply_to_each_transition": ["Succeeded"] },
+                    "inputs": "@toLower(string(coalesce(outputs('Compose_current_version')?['Owner']?['Email'], outputs('Compose_current_version')?['Owner']?['UserName'], triggerOutputs()?['body/Owner/Email'], '')))"
+                  },
+                  "Compose_current_reviewer_upn": {
+                    "type": "Compose",
+                    "runAfter": { "Compose_current_owner_upn": ["Succeeded"] },
+                    "inputs": "@toLower(string(coalesce(outputs('Compose_current_version')?['Reviewer']?['Email'], outputs('Compose_current_version')?['Reviewer']?['UserName'], triggerOutputs()?['body/Reviewer/Email'], '')))"
+                  },
+                  "Condition_shadow_columns_stale": {
+                    "type": "If",
+                    "description": "Contract DocumentRegistry.OwnerEmailText / .ReviewerEmailText are indexed Text shadows of the person columns, and the canvas app filters on them server side. If the person column has moved on and the shadow has not, the reviewer's board silently loses documents, so the shadow is repaired here. Comparing against the shadow's own current value makes the write self-limiting: once they agree, no further patch is issued.",
+                    "runAfter": { "Compose_current_reviewer_upn": ["Succeeded"] },
+                    "expression": {
+                      "or": [
+                        { "not": { "equals": ["@outputs('Compose_current_owner_upn')", "@toLower(string(coalesce(outputs('Compose_current_version')?['OwnerEmailText'], '')))"] } },
+                        { "not": { "equals": ["@outputs('Compose_current_reviewer_upn')", "@toLower(string(coalesce(outputs('Compose_current_version')?['ReviewerEmailText'], '')))"] } }
+                      ]
+                    },
+                    "actions": {
+                      "Try_sync_shadow_columns": {
+                        "type": "Scope",
+                        "runAfter": {},
+                        "actions": {
+                          "Patch_shadow_columns": {
+                            "type": "OpenApiConnection",
+                            "runAfter": {},
+                            "inputs": {
+                              "host": {
+                                "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+                                "connectionName": "shared_sharepointonline",
+                                "operationId": "PatchItem"
+                              },
+                              "parameters": {
+                                "dataset": "@parameters('spSiteUrl')",
+                                "table": "@parameters('documentRegistryList')",
+                                "id": "@triggerOutputs()?['body/ID']",
+                                "item/OwnerEmailText": "@{outputs('Compose_current_owner_upn')}",
+                                "item/ReviewerEmailText": "@{outputs('Compose_current_reviewer_upn')}"
+                              },
+                              "authentication": "@parameters('$authentication')"
+                            }
+                          }
+                        }
+                      },
+                      "Catch_sync_shadow_columns": {
+                        "type": "Scope",
+                        "runAfter": { "Try_sync_shadow_columns": ["Failed", "TimedOut"] },
+                        "actions": {
+                          "Compose_shadow_sync_failure": {
+                            "type": "Compose",
+                            "runAfter": {},
+                            "inputs": {
+                              "stage": "Patch_shadow_columns",
+                              "itemId": "@triggerOutputs()?['body/ID']",
+                              "documentId": "@outputs('Compose_document_id_text')",
+                              "detail": "@result('Try_sync_shadow_columns')"
+                            }
+                          },
+                          "Append_shadow_sync_failure": {
+                            "type": "AppendToArrayVariable",
+                            "runAfter": { "Compose_shadow_sync_failure": ["Succeeded"] },
+                            "inputs": {
+                              "name": "FailureLog",
+                              "value": "@outputs('Compose_shadow_sync_failure')"
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "else": { "actions": {} }
+                  },
+                  "Compose_current_escalation_level": {
+                    "type": "Compose",
+                    "description": "float() rather than int(): SharePoint renders a Number column in the versions payload with a decimal tail ('2.000000000000000'), which int() refuses. float() is applied to the RESULT of the if() rather than inside a branch of it, so neither branch can throw on an absent or empty value regardless of whether the runtime evaluates if() lazily - an absent or empty value simply reads as 0.",
+                    "runAfter": { "Condition_shadow_columns_stale": ["Succeeded"] },
+                    "inputs": "@float(if(empty(string(coalesce(outputs('Compose_current_version')?['EscalationLevel'], ''))), '0', string(coalesce(outputs('Compose_current_version')?['EscalationLevel'], '0'))))"
+                  },
+                  "Condition_reset_escalation_level": {
+                    "type": "If",
+                    "description": "ESCALATION RESET, enforcement half (runtime R-C1). The canvas app resets EscalationLevel on its own transitions, but client-side is not enforcement: a Regulatory Associate holds Contribute on the Document Registry and can set Status from the list UI or the API, bypassing every Power Fx formula. DailyReminder cannot be the enforcer either - its filter excludes ready statuses, so it never sees the transition. This flow does, on every write, whichever client made it, which is what a rule the whole escalation ladder depends on requires. THREE PROPERTIES. (1) It converges: the patch creates a new version, but the watermark below still records the version read at the START of this run, so the next run walks the bookkeeping version, finds no tracked-field change and no transition into a ready status, writes nothing and stops - the same shape as the shadow-column repair above. (2) It emits NO audit row: EscalationLevel is not one of the eight columns in contract auditing.trackedFields, and system bookkeeping does not belong in a 7 year FDA submission record - the same reasoning that moved the module-completion marker out of the Audit Log. (3) It cannot cost an audit row: the patch sits in its own Try/Catch, so a failure lands in the FailureLog and is reported, and the rows already written stand.",
+                    "runAfter": { "Compose_current_escalation_level": ["Succeeded"] },
+                    "expression": {
+                      "and": [
+                        { "equals": ["@variables('ResetEscalation')", true] },
+                        { "greater": ["@outputs('Compose_current_escalation_level')", 0] }
+                      ]
+                    },
+                    "actions": {
+                      "Try_reset_escalation_level": {
+                        "type": "Scope",
+                        "runAfter": {},
+                        "actions": {
+                          "Patch_escalation_level": {
+                            "type": "OpenApiConnection",
+                            "description": "Contract DocumentRegistry.EscalationLevel and .LastReminderSent. LastReminderSent is cleared with an empty string, the SharePoint connector's idiom for emptying a date column, so the next overdue episode starts from a clean slate rather than reporting a reminder that belongs to the previous one.",
+                            "runAfter": {},
+                            "inputs": {
+                              "host": {
+                                "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+                                "connectionName": "shared_sharepointonline",
+                                "operationId": "PatchItem"
+                              },
+                              "parameters": {
+                                "dataset": "@parameters('spSiteUrl')",
+                                "table": "@parameters('documentRegistryList')",
+                                "id": "@triggerOutputs()?['body/ID']",
+                                "item/EscalationLevel": 0,
+                                "item/LastReminderSent": ""
+                              },
+                              "authentication": "@parameters('$authentication')"
+                            },
+                            "runtimeConfiguration": {
+                              "retryPolicy": { "type": "exponential", "count": 3, "interval": "PT10S", "minimumInterval": "PT5S", "maximumInterval": "PT1M" }
+                            }
+                          }
+                        }
+                      },
+                      "Catch_reset_escalation_level": {
+                        "type": "Scope",
+                        "runAfter": { "Try_reset_escalation_level": ["Failed", "TimedOut"] },
+                        "actions": {
+                          "Compose_escalation_reset_failure": {
+                            "type": "Compose",
+                            "runAfter": {},
+                            "inputs": {
+                              "stage": "Patch_escalation_level",
+                              "itemId": "@triggerOutputs()?['body/ID']",
+                              "documentId": "@outputs('Compose_document_id_text')",
+                              "storedEscalationLevel": "@outputs('Compose_current_escalation_level')",
+                              "impact": "The document reached a ready status but its EscalationLevel was not reset to 0. Until it is, the next overdue episode for this document will skip the tier 1 owner reminder and open at the tier it retained.",
+                              "detail": "@result('Try_reset_escalation_level')"
+                            }
+                          },
+                          "Append_escalation_reset_failure": {
+                            "type": "AppendToArrayVariable",
+                            "runAfter": { "Compose_escalation_reset_failure": ["Succeeded"] },
+                            "inputs": {
+                              "name": "FailureLog",
+                              "value": "@outputs('Compose_escalation_reset_failure')"
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "else": { "actions": {} }
+                  },
+                  "Condition_advance_watermark": {
+                    "type": "If",
+                    "description": "The watermark only advances when every row of this walk was written. If anything failed, it is deliberately left where it was so the next run re-walks the same transitions; a duplicated audit row is recoverable, a missing one is not. It records the version read at the START of this run, deliberately: any bookkeeping version this run created (a shadow-column repair, an EscalationLevel reset) is therefore walked once by the next run, finds nothing to write, and the chain settles.",
+                    "runAfter": { "Condition_reset_escalation_level": ["Succeeded"] },
+                    "expression": {
+                      "and": [{ "equals": ["@length(variables('FailureLog'))", 0] }]
+                    },
+                    "actions": {
+                      "Condition_watermark_row_exists": {
+                        "type": "If",
+                        "runAfter": {},
+                        "expression": {
+                          "and": [{ "equals": ["@empty(body('Get_audit_state')?['value'])", false] }]
+                        },
+                        "actions": {
+                          "Patch_audit_state": {
+                            "type": "OpenApiConnection",
+                            "runAfter": {},
+                            "inputs": {
+                              "host": {
+                                "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+                                "connectionName": "shared_sharepointonline",
+                                "operationId": "PatchItem"
+                              },
+                              "parameters": {
+                                "dataset": "@parameters('spSiteUrl')",
+                                "table": "@parameters('systemStateList')",
+                                "id": "@first(body('Get_audit_state')?['value'])?['ID']",
+                                "item/StateValue": "@{string(coalesce(outputs('Compose_current_version')?['VersionId'], 0))}",
+                                "item/UpdatedAt": "@{utcNow()}",
+                                "item/UpdatedBy": "@{parameters('serviceAccountEmail')}"
+                              },
+                              "authentication": "@parameters('$authentication')"
+                            }
+                          }
+                        },
+                        "else": {
+                          "actions": {
+                            "Create_audit_state": {
+                              "type": "OpenApiConnection",
+                              "runAfter": {},
+                              "inputs": {
+                                "host": {
+                                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+                                  "connectionName": "shared_sharepointonline",
+                                  "operationId": "PostItem"
+                                },
+                                "parameters": {
+                                  "dataset": "@parameters('spSiteUrl')",
+                                  "table": "@parameters('systemStateList')",
+                                  "item/Title": "@{outputs('Compose_state_key')}",
+                                  "item/StateKey": "@{outputs('Compose_state_key')}",
+                                  "item/StateValue": "@{string(coalesce(outputs('Compose_current_version')?['VersionId'], 0))}",
+                                  "item/UpdatedAt": "@{utcNow()}",
+                                  "item/UpdatedBy": "@{parameters('serviceAccountEmail')}"
+                                },
+                                "authentication": "@parameters('$authentication')"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "else": { "actions": {} }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "Catch_diff": {
+          "type": "Scope",
+          "description": "Covers a failure of the versions REST call or of the diff composition itself. The failure is recorded so the reporting step below can fail the run and tell IT - an audit outage must never be invisible.",
+          "runAfter": { "Try_diff": ["Failed", "TimedOut"] },
+          "actions": {
+            "Compose_diff_failure": {
+              "type": "Compose",
+              "runAfter": {},
+              "inputs": {
+                "stage": "Try_diff",
+                "itemId": "@triggerOutputs()?['body/ID']",
+                "documentId": "@coalesce(triggerOutputs()?['body/DocumentID'], 'unknown')",
+                "detail": "@result('Try_diff')"
+              }
+            },
+            "Append_diff_failure": {
+              "type": "AppendToArrayVariable",
+              "runAfter": { "Compose_diff_failure": ["Succeeded"] },
+              "inputs": {
+                "name": "FailureLog",
+                "value": "@outputs('Compose_diff_failure')"
+              }
+            }
+          }
+        },
+        "Compose_document_id_html": {
+          "type": "Compose",
+          "description": "DocumentID is a stored string in a list any Associate can write to, so it is HTML encoded before it reaches a mail body.",
+          "runAfter": { "Catch_diff": ["Succeeded", "Skipped"] },
+          "inputs": "@replace(replace(replace(replace(replace(string(coalesce(triggerOutputs()?['body/DocumentID'], 'unknown')), '&', '&amp;'), '<', '&lt;'), '>', '&gt;'), '\"', '&quot;'), '''', '&#39;')"
+        },
+        "Compose_failure_log_html": {
+          "type": "Compose",
+          "description": "The FailureLog quotes connector errors and field values, both of which originate in data a person typed.",
+          "runAfter": { "Compose_document_id_html": ["Succeeded"] },
+          "inputs": "@replace(replace(replace(replace(replace(string(variables('FailureLog')), '&', '&amp;'), '<', '&lt;'), '>', '&gt;'), '\"', '&quot;'), '''', '&#39;')"
+        },
+        "Condition_audit_failures": {
+          "type": "If",
+          "description": "Security H3. The old flow collected a FailureLog and then always reported Succeeded with no notification, so a lost audit row was silent AND permanent. Now IT is emailed and the run is terminated as Failed, which is what a health monitor and the run history can actually see.",
+          "runAfter": { "Compose_failure_log_html": ["Succeeded"] },
+          "expression": {
+            "and": [{ "greater": ["@length(variables('FailureLog'))", 0] }]
+          },
+          "actions": {
+            "Send_audit_failure_report": {
+              "type": "OpenApiConnection",
+              "runAfter": {},
+              "inputs": {
+                "host": {
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_office365",
+                  "connectionName": "shared_office365",
+                  "operationId": "SendEmailV2"
+                },
+                "parameters": {
+                  "emailMessage/To": "@parameters('itAdminEmail')",
+                  "emailMessage/Subject": "ACTION REQUIRED: ReguFlow Audit Logger could not write @{length(variables('FailureLog'))} audit record(s)",
+                  "emailMessage/Body": "<html><body style=\"font-family:Segoe UI,Arial,sans-serif\"><h3>The ReguFlow audit trail is incomplete</h3><p>The Audit Logger failed to write at least one row for registry item <strong>@{triggerOutputs()?['body/ID']}</strong> (@{outputs('Compose_document_id_html')}). The Audit Log is a 7 year FDA submission record, so this is a compliance incident and not a transient warning. The version watermark for this item has deliberately NOT been advanced, so the next change to the item will replay the same transitions and may write duplicates; duplicates are recoverable, a missing entry is not.</p><pre style=\"white-space:pre-wrap\">@{outputs('Compose_failure_log_html')}</pre></body></html>",
+                  "emailMessage/Importance": "High"
+                },
+                "authentication": "@parameters('$authentication')"
+              }
+            },
+            "Terminate_audit_incomplete": {
+              "type": "Terminate",
+              "runAfter": { "Send_audit_failure_report": ["Succeeded", "Failed", "TimedOut"] },
+              "inputs": {
+                "runStatus": "Failed",
+                "runError": {
+                  "code": "ReguFlowAuditRowNotWritten",
+                  "message": "One or more Audit Log rows could not be written. The run is marked Failed on purpose: an incomplete 7 year compliance record must be visible in run history and to the health monitor, not swallowed by a success."
+                }
+              }
+            }
+          },
+          "else": {
+            "actions": {
+              "Compose_run_summary": {
+                "type": "Compose",
+                "description": "Terminal no-op on the healthy path so run history shows what was evaluated.",
+                "runAfter": {},
+                "inputs": {
+                  "itemId": "@triggerOutputs()?['body/ID']",
+                  "documentId": "@coalesce(triggerOutputs()?['body/DocumentID'], 'unknown')",
+                  "auditRowsWritten": "@variables('RowsWritten')",
+                  "checkedUtc": "@{utcNow()}"
+                }
+              }
+            }
+          }
+        }
+      },
+      "outputs": {}
+    }
+  }
+}

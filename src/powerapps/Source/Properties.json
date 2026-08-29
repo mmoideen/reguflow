@@ -1,0 +1,52 @@
+{
+  "$comment": [
+    "App-level settings that are otherwise ONLY a manual toggle in Power Apps Studio.",
+    "",
+    "This file exists because of R-C3. The scorecard projects the whole Document",
+    "Registry through a non-delegable ForAll, so the number of rows it can ever see is",
+    "the app's 'Data row limit for non-delegable queries' setting. That setting defaults",
+    "to 500, is not part of the source a reviewer reads, and was carried by nothing in",
+    "this repository - so a re-import into a new environment silently reverted it to 500",
+    "and computed executive readiness over the oldest 500 documents. ForAll returns rows",
+    "in ID order, so the documents that got dropped were the newest, which are also the",
+    "least complete: the resulting score was biased UPWARD, in the one direction nobody",
+    "double-checks.",
+    "",
+    "DataLimit is the repository-facing name for that setting and is the value a human",
+    "should read and set. DefaultConnectedDataSourceMaxGetCount is the property name the",
+    "packed .msapp actually carries; pac canvas pack reads THAT one. They are kept equal",
+    "on purpose - if they ever disagree, the msapp property wins and the comment lies.",
+    "",
+    "Changing this value is not a substitute for the truncation banner. The app detects",
+    "truncation empirically (ScorecardLoader asks the server for one row beyond the last",
+    "one it received), so the banner fires whatever this number happens to be. This file",
+    "makes the intended value survive a round trip; the probe makes the app honest when",
+    "it does not.",
+    "",
+    "pac canvas unpack REGENERATES this file with the app id, document version and the",
+    "studio's own layout properties. After a round trip, re-apply the two values below",
+    "and keep the rest of what the studio wrote. See README section 2."
+  ],
+
+  "ContractVersion": "2.0.0",
+
+  "DataLimit": 2000,
+  "DefaultConnectedDataSourceMaxGetCount": 2000,
+
+  "$comment_datalimit": "contract.limits.powerAppsDelegationLimit = 2000, against contract.limits.expectedDocumentCount = 500. The studio default of 500 is exactly the expected registry size, so it would begin truncating on the day the registry reached its planned capacity.",
+
+  "EnableInstrumentation": false,
+  "DocumentLayoutWidth": 1366,
+  "DocumentLayoutHeight": 768,
+  "DocumentLayoutOrientation": "landscape",
+  "DocumentLayoutScaleToFit": true,
+  "DocumentLayoutMaintainAspectRatio": false,
+  "DocumentLayoutLockOrientation": false,
+
+  "$comment_features": "Named formulas and user-defined functions must both be ON or App.fx.yaml will not build: the transition table, the role map, the guard evaluator and the readiness maths are all named formulas or UDFs. Delayed load keeps first paint inside contract.performanceTargets.appLoadSeconds = 3. These are studio feature switches rather than plain properties, so they are recorded here as documentation and must be confirmed in Settings > Updates after import.",
+  "RequiredFeatureSwitches": {
+    "EnableNamedFormulas": true,
+    "EnableUserDefinedFunctions": true,
+    "DelayedLoad": true
+  }
+}

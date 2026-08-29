@@ -1,0 +1,136 @@
+# =============================================================================
+# ReadinessGauge - circular readiness gauge (PRD 6.2)
+#
+# Canvas apps cannot draw an arc: there is no arc primitive, no path control
+# and no canvas element. The gauge is therefore an inline SVG donut rendered by
+# an htmlViewer, driven entirely by the Percentage input property.
+#
+# Colour zones come from GaugeZoneHex() in App.fx.yaml, which is a transcription
+# of contract.readinessScoring.gaugeZones: red [0,50), yellow [50,80),
+# green [80,100].
+#
+# A blank Percentage renders as N/A, never as 0%. That matters because
+# contract.readinessScoring.emptyModuleBehaviour is notApplicable and
+# ReadinessPercent() returns Blank() rather than dividing by zero.
+#
+# htmlViewer has no OnSelect, so a transparent button sits on top of it and
+# raises the component's OnSelect behaviour property.
+# =============================================================================
+ReadinessGauge As component:
+    CustomProperties:
+        Percentage:
+            PropertyKind: Input
+            DisplayName: Percentage
+            Description: Readiness from 0 to 100. Blank renders as N/A rather than 0 percent.
+            DataType: Number
+        OnSelect:
+            PropertyKind: Event
+            DisplayName: OnSelect
+            Description: Raised when the gauge is activated. PRD 6.2 uses it to open the registry filtered to documents that are not yet ready.
+            ReturnType: None
+            Parameters: []
+
+    Properties:
+        Width: =240
+        Height: =200
+        AccessAppScope: =true
+        Percentage: =0
+        OnSelect: =false
+
+    Children:
+        - gaugeSvg As htmlViewer:
+            Properties:
+                X: =0
+                Y: =0
+                Width: =Parent.Width
+                Height: =Parent.Height
+                HtmlText: |-
+                    =With(
+                        {
+                            // Clamp defensively: a caller that hands us 118 or -4 gets a
+                            // sane arc rather than a wrapped one. Blank stays blank.
+                            pct:
+                                If(
+                                    IsBlank(Percentage),
+                                    Blank(),
+                                    Max(0, Min(100, Percentage))
+                                ),
+                            // 2 * pi * r for r = 54.
+                            circumference: 339.29
+                        },
+                        With(
+                            {
+                                // Guarded: pct is never Blank inside this branch, and
+                                // the divisor is the literal 100.
+                                dash: If(IsBlank(pct), 0, pct / 100 * 339.29),
+                                zoneHex: GaugeZoneHex(pct),
+                                caption:
+                                    If(
+                                        IsBlank(pct),
+                                        "N/A",
+                                        // The en-US marker is not decoration: without it
+                                        // a viewer in a comma-decimal locale would emit
+                                        // "50,00" into the SVG and the arc would not draw.
+                                        Text(Round(pct, 0), "[$-en-US]0") & "%"
+                                    )
+                            },
+                            "<div style='display:flex;align-items:center;justify-content:center;height:100%;font-family:Segoe UI,Segoe,Arial,sans-serif;'>"
+                            & "<svg viewBox='0 0 120 120' width='100%' height='100%' role='img' aria-label='Overall submission readiness " & caption & "'>"
+                            & "<circle cx='60' cy='60' r='54' fill='none' stroke='" & nfHexTrack & "' stroke-width='12'/>"
+                            & If(
+                                IsBlank(pct),
+                                "",
+                                "<circle cx='60' cy='60' r='54' fill='none' stroke='" & zoneHex & "' stroke-width='12' stroke-linecap='round'"
+                                & " stroke-dasharray='" & Text(dash, "[$-en-US]0.00") & " " & Text(circumference, "[$-en-US]0.00") & "'"
+                                & " transform='rotate(-90 60 60)'/>"
+                            )
+                            & "<text x='60' y='56' text-anchor='middle' dominant-baseline='middle' font-size='24' font-weight='600' fill='"
+                            & nfHexTextPrimary & "'>" & caption & "</text>"
+                            & "<text x='60' y='80' text-anchor='middle' dominant-baseline='middle' font-size='8' letter-spacing='1' fill='"
+                            & nfHexTextSecondary & "'>READY</text>"
+                            & "</svg></div>"
+                        )
+                    )
+
+        - gaugeZoneCaption As label:
+            Properties:
+                X: =0
+                Y: =Parent.Height - 22
+                Width: =Parent.Width
+                Height: =20
+                Align: =Align.Center
+                Size: =9
+                FontWeight: =FontWeight.Semibold
+                Color: =GaugeZoneColor(Percentage)
+                Text: |-
+                    =Switch(
+                        GaugeZone(Percentage),
+                        "red", "Behind - under 50%",
+                        "yellow", "At risk - 50 to 79%",
+                        "green", "On track - 80% and above",
+                        "Not applicable - no documents"
+                    )
+
+        # htmlViewer cannot be selected, so this transparent button carries the
+        # hit target and raises the component's OnSelect behaviour property.
+        - gaugeHitTarget As button:
+            Properties:
+                X: =0
+                Y: =0
+                Width: =Parent.Width
+                Height: =Parent.Height - 24
+                Text: =""
+                Fill: =RGBA(0, 0, 0, 0)
+                HoverFill: =RGBA(0, 0, 0, 0.04)
+                PressedFill: =RGBA(0, 0, 0, 0.08)
+                BorderThickness: =0
+                FocusedBorderThickness: =2
+                AccessibleLabel: |-
+                    ="Overall submission readiness "
+                    & If(IsBlank(Percentage), "not applicable", Text(Round(Percentage, 0), "[$-en-US]0") & " percent")
+                    & ". Activate to open the registry."
+                OnSelect: |-
+                    =// Raise the component's own behaviour property. Inside a
+                    // component a bare custom behaviour property is invoked like a
+                    // function; it cannot resolve to this button's own OnSelect.
+                    OnSelect()

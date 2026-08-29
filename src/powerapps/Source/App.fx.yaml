@@ -1,0 +1,641 @@
+# =============================================================================
+# ReguFlow - Power Apps canvas app source
+# Contract: contracts/reguflow.contract.json (contractVersion 2.0.0)
+#
+# Everything in this file that encodes a business rule (status machine,
+# transition guards, readiness scoring, gauge zones, due-date bands, role ->
+# screen mapping, escalation tiers) is transcribed from the contract. If the
+# contract changes, this file changes with it - there is no second copy of
+# these rules anywhere in the app.
+#
+# The `Formulas:` block holds Power Fx named formulas and user-defined
+# functions (UDFs). Named formulas and UDFs must be enabled in
+# Settings > Updates > Features before the app will build - see README.md.
+# =============================================================================
+App As appinfo:
+    Formulas:
+        # -------------------------------------------------------------------
+        # Palette. Themes.json mirrors these values for the studio designer,
+        # but THIS block is authoritative: every control binds to these names
+        # rather than to a theme slot, so the app renders identically whether
+        # or not a theme is applied at import time.
+        # -------------------------------------------------------------------
+        nfColorPageBg: =RGBA(247, 249, 252, 1)
+        nfColorSurface: =RGBA(255, 255, 255, 1)
+        nfColorSurfaceAlt: =RGBA(241, 244, 249, 1)
+        nfColorBorder: =RGBA(225, 229, 235, 1)
+        nfColorTextPrimary: =RGBA(28, 32, 38, 1)
+        nfColorTextSecondary: =RGBA(96, 104, 116, 1)
+        nfColorOnAccent: =RGBA(255, 255, 255, 1)
+        nfColorBrand: =RGBA(15, 108, 189, 1)
+        nfColorBrandDark: =RGBA(11, 82, 143, 1)
+        nfColorNeutral: =RGBA(75, 85, 99, 1)
+        nfColorWarning: =RGBA(180, 83, 9, 1)
+        nfColorSuccess: =RGBA(16, 124, 16, 1)
+        nfColorDanger: =RGBA(196, 49, 75, 1)
+        nfColorPurple: =RGBA(107, 47, 160, 1)
+
+        # Hex equivalents, needed because the ReadinessGauge draws an inline
+        # SVG inside an htmlViewer and SVG cannot consume a Power Fx Color.
+        nfHexNeutral: ="#4B5563"
+        nfHexWarning: ="#B45309"
+        nfHexSuccess: ="#107C10"
+        nfHexDanger: ="#C4314B"
+        nfHexTrack: ="#E1E5EB"
+        nfHexTextPrimary: ="#1C2026"
+        nfHexTextSecondary: ="#606874"
+
+        # -------------------------------------------------------------------
+        # contract.statusMachine.transitions
+        # AllowedRoles and Guards are pipe-delimited and pipe-wrapped so that
+        # membership can be tested with Find("|Name|", list) - an exact match
+        # that cannot be fooled by one role key being a substring of another
+        # (e.g. "Directors" vs "RegulatoryDirectors").
+        # A transition with no guards carries an empty Guards string.
+        # -------------------------------------------------------------------
+        nfTransitions: |-
+            =Table(
+                { FromStatus: "Draft",      ToStatus: "In Review",  AllowedRoles: "|RegulatoryDirectors|RegulatoryAssociates|ITAdmins|", Guards: "|reviewerAssigned|reviewerIsNotOwner|reviewDueDatePresent|documentLinkPresent|" },
+                { FromStatus: "In Review",  ToStatus: "QC Pending", AllowedRoles: "|DocumentReviewers|RegulatoryDirectors|ITAdmins|",    Guards: "|reviewApproved|" },
+                { FromStatus: "In Review",  ToStatus: "Rejected",   AllowedRoles: "|DocumentReviewers|RegulatoryDirectors|ITAdmins|",    Guards: "|reviewerCommentsPresent|" },
+                { FromStatus: "In Review",  ToStatus: "Draft",      AllowedRoles: "|RegulatoryDirectors|ITAdmins|",                      Guards: "" },
+                { FromStatus: "QC Pending", ToStatus: "Approved",   AllowedRoles: "|RegulatoryDirectors|ITAdmins|",                      Guards: "|reviewApproved|" },
+                { FromStatus: "QC Pending", ToStatus: "Rejected",   AllowedRoles: "|RegulatoryDirectors|ITAdmins|",                      Guards: "|reviewerCommentsPresent|" },
+                { FromStatus: "Rejected",   ToStatus: "Draft",      AllowedRoles: "|RegulatoryDirectors|RegulatoryAssociates|ITAdmins|", Guards: "" },
+                { FromStatus: "Approved",   ToStatus: "Submitted",  AllowedRoles: "|RegulatoryDirectors|ITAdmins|",                      Guards: "" },
+                { FromStatus: "Approved",   ToStatus: "Draft",      AllowedRoles: "|RegulatoryDirectors|ITAdmins|",                      Guards: "" }
+            )
+
+        # contract.roles - Entra group, screen list and privilege rank.
+        # Rank is used to pick the most privileged group a user actually
+        # belongs to; it is never used to grant a role by default.
+        nfRoleGroups: |-
+            =Table(
+                { RoleKey: "ITAdmins",             EntraGroup: "IT-Admins",             Rank: 5, Screens: "|Dashboard|Registry|Review|Admin|" },
+                { RoleKey: "RegulatoryDirectors",  EntraGroup: "Regulatory-Directors",  Rank: 4, Screens: "|Dashboard|Registry|Review|Admin|" },
+                { RoleKey: "RegulatoryAssociates", EntraGroup: "Regulatory-Associates", Rank: 3, Screens: "|Dashboard|Registry|Review|" },
+                { RoleKey: "DocumentReviewers",    EntraGroup: "Document-Reviewers",    Rank: 2, Screens: "|Review|" },
+                { RoleKey: "Executives",           EntraGroup: "Executives",            Rank: 1, Screens: "|Dashboard|" }
+            )
+
+        # contract.roles[].listPermissions, transcribed so that the app can tell
+        # in advance which lists a role is entitled to read. Without this the
+        # Dashboard reads Review Assignments for an Executive - who the contract
+        # grants "None" - and the 403 surfaces as a red error toast every 30
+        # seconds on the one screen that role is allowed to see (R-H8).
+        nfRoleListPermissions: |-
+            =Table(
+                { RoleKey: "ITAdmins",             DocumentRegistry: "FullControl", ReviewAssignments: "FullControl",             AuditLog: "FullControl" },
+                { RoleKey: "RegulatoryDirectors",  DocumentRegistry: "FullControl", ReviewAssignments: "FullControl",             AuditLog: "Read" },
+                { RoleKey: "RegulatoryAssociates", DocumentRegistry: "Contribute",  ReviewAssignments: "Contribute",              AuditLog: "Read" },
+                { RoleKey: "DocumentReviewers",    DocumentRegistry: "Read",        ReviewAssignments: "ContributeOwnItemsOnly",  AuditLog: "None" },
+                { RoleKey: "Executives",           DocumentRegistry: "Read",        ReviewAssignments: "None",                    AuditLog: "None" }
+            )
+
+        # The least-privileged contract role. Used as the fail-closed default
+        # when group resolution finds nothing or errors. NEVER an admin role.
+        nfFallbackRole: ="Executives"
+
+        # contract.readinessScoring / contract.limits
+        #
+        # nfDelegationLimit is the contract's ceiling, NOT the app's actual data
+        # row limit. The real cap is the studio setting carried in
+        # Source/Properties.json (DataLimit). Truncation is therefore detected
+        # EMPIRICALLY - by asking the server for one more row than came back -
+        # and never by comparing a row count against this constant (R-C3).
+        nfDelegationLimit: =2000
+        nfGalleryPageSize: =100
+        nfTopOverdueCount: =5
+        nfCriticalReadinessBelowPercent: =50
+        nfCriticalDaysToTargetBelow: =30
+
+        # contract.dueDateBands.dueSoonMaxDays - explicit so DueBandLabel()
+        # never has to re-derive "48h" from the contract's prose.
+        nfDueSoonMaxDays: =2
+
+        # contract.performanceTargets.galleryRefreshSeconds = 30, in ms.
+        nfScorecardRefreshMs: =30000
+
+        # Office365Groups.ListGroupMembers returns one page. A response of
+        # exactly this size means there may be members we never saw, which is
+        # the difference between "not a member" and "could not tell" (R-M5).
+        nfGroupMemberPageSize: =100
+
+        # Rolling window the Admin audit screen opens on. Paging descends from
+        # the newest row, so this bounds the query rather than the scroll.
+        nfAuditDefaultWindowDays: =30
+
+        # contract.namingConventions.documentIdFormat = REG-YYYY-NNNN, so the
+        # per-year sequence has four digits and cannot exceed this.
+        nfDocumentIdMaxSequence: =9999
+
+        # -------------------------------------------------------------------
+        # Pure helper functions. All parameters are scalars: UDFs never reach
+        # out to a variable, collection or data source, so they are safe to
+        # call from inside a component (which has its own scope).
+        # -------------------------------------------------------------------
+
+        # contract.readinessScoring.readyStatuses / statusMachine.readyStatuses
+        "IsReadyStatus(statusName: Text): Boolean": |-
+            =statusName = "Approved" || statusName = "Submitted"
+
+        # contract.statusMachine.terminal.
+        # NOTE: this is NOT the EscalationLevel reset predicate. The contract's
+        # escalationResetStatuses are the READY statuses (Approved AND
+        # Submitted), so every escalation reset calls IsReadyStatus(), never
+        # this function. Resetting only on Submitted lets a document that was
+        # ever overdue keep its tier through approval, so its next overdue
+        # episode skips the tier-1 owner reminder (R-C1).
+        "IsTerminalStatus(statusName: Text): Boolean": |-
+            =statusName = "Submitted"
+
+        # contract.statusMachine.escalationResetStatuses. Named separately from
+        # IsReadyStatus() so the reset rule is greppable and so a future
+        # contract change that separates the two sets has exactly one edit site.
+        "ResetsEscalationLevel(statusName: Text): Boolean": |-
+            =IsReadyStatus(statusName)
+
+        # contract.roles[].listPermissions.ReviewAssignments. "None" means the
+        # role has no read access at all and the app must not issue the query.
+        "RoleCanReadReviewAssignments(roleKey: Text): Boolean": |-
+            =Coalesce(LookUp(nfRoleListPermissions, RoleKey = roleKey, ReviewAssignments), "None") <> "None"
+
+        # contract.roles[].listPermissions.DocumentRegistry. Contribute and
+        # FullControl may create and edit registry rows; Read and None may not.
+        "RoleCanEditRegistry(roleKey: Text): Boolean": |-
+            =With(
+                { perm: Coalesce(LookUp(nfRoleListPermissions, RoleKey = roleKey, DocumentRegistry), "None") },
+                perm = "Contribute" || perm = "FullControl"
+            )
+
+        # Reassigning ownership is a FullControl act: it moves accountability
+        # for a regulated document and, through OwnerEmailText, moves the
+        # document out of the previous owner's queue. Associates hold
+        # Contribute, so the Owner picker is read-only for them.
+        "RoleCanReassignOwner(roleKey: Text): Boolean": |-
+            =Coalesce(LookUp(nfRoleListPermissions, RoleKey = roleKey, DocumentRegistry), "None") = "FullControl"
+
+        # PRD 6.1 / DEVIATIONS D-04: executives get NO document-level detail.
+        # Derived from contract.roles[].screens rather than hard-coded: a role
+        # that can reach neither the registry nor the review board has no
+        # legitimate use for document names, owner identity or file links, so
+        # the scorecard never projects them into that user's client (sec M1).
+        "RoleSeesDocumentDetail(roleKey: Text): Boolean": |-
+            =RoleCanSeeScreen(roleKey, "Registry") || RoleCanSeeScreen(roleKey, "Review")
+
+        # contract.statusMachine.guardDefinitions.documentLinkPresent: http,
+        # https, or one of the Office protocol-handler schemes SharePoint hands
+        # out for open-in-client links. A non-empty string is NOT enough - a
+        # bare file path or a javascript: URI would pass a length test.
+        "IsAllowedDocumentLink(link: Text): Boolean": |-
+            =With(
+                { v: Lower(Trim(Coalesce(link, ""))) },
+                StartsWith(v, "http://")
+                    || StartsWith(v, "https://")
+                    || StartsWith(v, "ms-word:")
+                    || StartsWith(v, "ms-excel:")
+                    || StartsWith(v, "ms-powerpoint:")
+            )
+
+        # Minimal HTML escaping for text that is injected into an htmlViewer.
+        # & must be substituted first or it would double-escape the entities
+        # produced by the substitutions that follow it.
+        "HtmlEscape(value: Text): Text": |-
+            =Substitute(
+                Substitute(
+                    Substitute(
+                        Substitute(Coalesce(value, ""), "&", "&amp;"),
+                        "<",
+                        "&lt;"
+                    ),
+                    ">",
+                    "&gt;"
+                ),
+                Char(34),
+                "&quot;"
+            )
+
+        # Strip the time component so day-level comparisons are locale-safe.
+        # Text()/DateValue() round-tripping is deliberately avoided here: it
+        # depends on the viewer's locale and silently mis-parses dd/mm dates.
+        "DayOnly(d: DateTime): Date": |-
+            =If(IsBlank(d), Blank(), Date(Year(d), Month(d), Day(d)))
+
+        # SharePoint stores DateOnly columns at midnight UTC. Power Apps
+        # converts to local on read, so a document due 2026-08-28 arrives as
+        # 2026-08-27T20:00 in America/New_York and would be reported a day
+        # early. Adding the offset back recovers the intended calendar day.
+        "SpDay(d: DateTime): Date": |-
+            =If(IsBlank(d), Blank(), DayOnly(DateAdd(d, TimeZoneOffset(d), TimeUnit.Minutes)))
+
+        # Inverse of SpDay: turn a local calendar day into the UTC instant that
+        # SharePoint stores for it, so that DELEGATED date filters compare
+        # like for like. Without this, "DueDate < Today()" marks everything
+        # due today as overdue in any negative UTC offset.
+        "ToUtcInstant(localDay: Date): DateTime": |-
+            =If(IsBlank(localDay), Blank(), DateAdd(localDay, -TimeZoneOffset(localDay), TimeUnit.Minutes))
+
+        # contract.readinessScoring: roundHalfUp, precision 0.
+        # A module (or a whole registry) with zero documents returns Blank(),
+        # which every caller renders as "N/A" - never 0% and never 100%.
+        # totalCount is guarded so this can never divide by zero.
+        #
+        # THE ORDER OF OPERATIONS IS LOAD-BEARING and matches
+        # engine/src/readiness.ts exactly: (ready * 100) / total, then
+        # floor(x + 0.5). Multiplying first keeps exact halves exact.
+        # readiness.ts:89-93 explains why; the reviewers proved the two orders
+        # actually diverge at realistic registry sizes - 23 ready of 40 is
+        # (23*100)/40 = 57.5 -> 58, but 23/40*100 = 57.49999999999999 -> 57.
+        # RoundDown(x + 0.5, 0) is Math.floor(x + 0.5) for a non-negative x,
+        # which is what roundHalfUp() in the engine computes.
+        "ReadinessPercent(readyCount: Number, totalCount: Number): Number": |-
+            =If(
+                totalCount <= 0,
+                Blank(),
+                RoundDown((readyCount * 100) / totalCount + 0.5, 0)
+            )
+
+        # contract.readinessScoring.gaugeZones
+        # red [0,50)  yellow [50,80)  green [80,100]
+        "GaugeZone(pct: Number): Text": |-
+            =If(IsBlank(pct), "notApplicable", pct < 50, "red", pct < 80, "yellow", "green")
+
+        "GaugeZoneColor(pct: Number): Color": |-
+            =Switch(
+                GaugeZone(pct),
+                "red", nfColorDanger,
+                "yellow", nfColorWarning,
+                "green", nfColorSuccess,
+                nfColorNeutral
+            )
+
+        "GaugeZoneHex(pct: Number): Text": |-
+            =Switch(
+                GaugeZone(pct),
+                "red", nfHexDanger,
+                "yellow", nfHexWarning,
+                "green", nfHexSuccess,
+                nfHexNeutral
+            )
+
+        # PRD 6.2 status badge colours.
+        "StatusFill(statusName: Text): Color": |-
+            =Switch(
+                statusName,
+                "Draft", nfColorNeutral,
+                "In Review", nfColorBrand,
+                "QC Pending", nfColorWarning,
+                "Approved", nfColorSuccess,
+                "Submitted", nfColorPurple,
+                "Rejected", nfColorDanger,
+                nfColorNeutral
+            )
+
+        # Every fill returned by StatusFill() was chosen to clear 4.5:1
+        # against white, so every badge label is white. Written out in full
+        # so that changing one badge's contrast only touches one line.
+        "StatusTextColor(statusName: Text): Color": |-
+            =Switch(
+                statusName,
+                "Draft", nfColorOnAccent,
+                "In Review", nfColorOnAccent,
+                "QC Pending", nfColorOnAccent,
+                "Approved", nfColorOnAccent,
+                "Submitted", nfColorOnAccent,
+                "Rejected", nfColorOnAccent,
+                nfColorOnAccent
+            )
+
+        # contract.dueDateBands. Whole-day arithmetic, evaluated against the
+        # start of the current day. Documents already in a ready status are
+        # never flagged: they return the excludedStatusLabel "complete".
+        "DueBandLabel(dueDay: Date, statusName: Text, todayDay: Date): Text": |-
+            =If(
+                IsReadyStatus(statusName),
+                "complete",
+                IsBlank(dueDay),
+                "unknown",
+                DateDiff(todayDay, dueDay, TimeUnit.Days) < 0,
+                "overdue",
+                DateDiff(todayDay, dueDay, TimeUnit.Days) <= nfDueSoonMaxDays,
+                "dueSoon",
+                "onTrack"
+            )
+
+        # contract.dueDateBands colours, including excludedStatusColour green.
+        "DueBandColor(band: Text): Color": |-
+            =Switch(
+                band,
+                "overdue", nfColorDanger,
+                "dueSoon", nfColorWarning,
+                "onTrack", nfColorSuccess,
+                "complete", nfColorSuccess,
+                nfColorNeutral
+            )
+
+        "DueBandText(band: Text): Text": |-
+            =Switch(
+                band,
+                "overdue", "Overdue",
+                "dueSoon", "Due soon",
+                "onTrack", "On track",
+                "complete", "Complete",
+                "No due date"
+            )
+
+        # contract.roles[].screens
+        "RoleCanSeeScreen(roleKey: Text, screenName: Text): Boolean": |-
+            =!IsBlank(
+                Find(
+                    "|" & screenName & "|",
+                    Coalesce(LookUp(nfRoleGroups, RoleKey = roleKey, Screens), "")
+                )
+            )
+
+        # ---- the one and only status-machine authority -------------------
+        # Returns Blank() when the (from -> to) pair is not in the contract.
+        "TransitionAllowedRoles(fromStatus: Text, toStatus: Text): Text": |-
+            =LookUp(nfTransitions, FromStatus = fromStatus && ToStatus = toStatus, AllowedRoles)
+
+        "TransitionGuards(fromStatus: Text, toStatus: Text): Text": |-
+            =LookUp(nfTransitions, FromStatus = fromStatus && ToStatus = toStatus, Guards)
+
+        # THE transition rule. Every screen that moves a document calls this
+        # function and nothing else; CanTransition() below is a thin wrapper.
+        # Returns "" when the move is legal, otherwise the reason it is not.
+        # Guard semantics come straight from
+        # contract.statusMachine.guardDefinitions.
+        # `reviewerComments` is ALWAYS the note the caller is supplying with
+        # THIS move - the text box on the Registry detail panel or the board
+        # move panel - and never a value read back off the document or off an
+        # earlier review assignment. contract.guardDefinitions
+        # .reviewerCommentsPresent is explicit that an approving comment from a
+        # previous round must never stand as the justification for a rejection,
+        # so no caller may pass an inherited value into this parameter.
+        "TransitionBlockReason(fromStatus: Text, toStatus: Text, roleKey: Text, ownerEmail: Text, reviewerEmail: Text, reviewDueDay: Date, todayDay: Date, documentLink: Text, latestReviewApproved: Boolean, reviewerComments: Text): Text": |-
+            =With(
+                {
+                    allowed: TransitionAllowedRoles(fromStatus, toStatus),
+                    guards: Coalesce(TransitionGuards(fromStatus, toStatus), ""),
+                    ownerKey: Lower(Trim(Coalesce(ownerEmail, ""))),
+                    reviewerKey: Lower(Trim(Coalesce(reviewerEmail, "")))
+                },
+                If(
+                    fromStatus = toStatus,
+                    "The document is already in status " & toStatus & ".",
+
+                    IsBlank(allowed),
+                    "There is no " & fromStatus & " to " & toStatus & " transition in the contract status machine.",
+
+                    IsBlank(Find("|" & roleKey & "|", allowed)),
+                    "Your role (" & roleKey & ") may not move a document from " & fromStatus & " to " & toStatus & ".",
+
+                    !IsBlank(Find("|reviewerAssigned|", guards)) && Len(reviewerKey) = 0,
+                    "Guard reviewerAssigned failed. Assign a Reviewer before sending the document for review.",
+
+                    // Segregation of duties. Without this an author reviews
+                    // their own document and the only remaining control is the
+                    // director-only final sign-off.
+                    !IsBlank(Find("|reviewerIsNotOwner|", guards)) && Len(ownerKey) > 0 && reviewerKey = ownerKey,
+                    "Guard reviewerIsNotOwner failed. The Reviewer must not be the document Owner.",
+
+                    !IsBlank(Find("|reviewDueDatePresent|", guards)) && IsBlank(reviewDueDay),
+                    "Guard reviewDueDatePresent failed. Set a Review Due Date.",
+
+                    !IsBlank(Find("|reviewDueDatePresent|", guards)) && reviewDueDay < todayDay,
+                    "Guard reviewDueDatePresent failed. The Review Due Date is in the past.",
+
+                    !IsBlank(Find("|documentLinkPresent|", guards)) && Len(Trim(Coalesce(documentLink, ""))) = 0,
+                    "Guard documentLinkPresent failed. The document link is empty.",
+
+                    !IsBlank(Find("|documentLinkPresent|", guards)) && !IsAllowedDocumentLink(documentLink),
+                    "Guard documentLinkPresent failed. The document link must start with http, https, ms-word, ms-excel or ms-powerpoint.",
+
+                    !IsBlank(Find("|reviewApproved|", guards)) && !latestReviewApproved,
+                    "Guard reviewApproved failed. The most recent review assignment is not Complete with outcome Approved.",
+
+                    !IsBlank(Find("|reviewerCommentsPresent|", guards)) && Len(Trim(Coalesce(reviewerComments, ""))) = 0,
+                    "Guard reviewerCommentsPresent failed. Type the reason for this rejection. Comments from an earlier review round do not count.",
+
+                    ""
+                )
+            )
+
+        "CanTransition(fromStatus: Text, toStatus: Text, roleKey: Text, ownerEmail: Text, reviewerEmail: Text, reviewDueDay: Date, todayDay: Date, documentLink: Text, latestReviewApproved: Boolean, reviewerComments: Text): Boolean": |-
+            =Len(
+                TransitionBlockReason(
+                    fromStatus, toStatus, roleKey, ownerEmail, reviewerEmail, reviewDueDay,
+                    todayDay, documentLink, latestReviewApproved, reviewerComments
+                )
+            ) = 0
+
+        # RFC 4180 cell: wrap in quotes, double any embedded quote, and strip
+        # CR/LF so a multi-line Comments value cannot break the row structure.
+        #
+        # RFC 4180 quoting is not enough on its own. Excel, LibreOffice and
+        # Google Sheets all treat a cell whose first character is = + - @ or a
+        # tab as a FORMULA and evaluate it on open, quotes or no quotes - so an
+        # audit row containing =HYPERLINK(...) or a DDE payload becomes code the
+        # moment a compliance reviewer opens the export. Prefixing a single
+        # quote is the OWASP-recommended neutralisation: the spreadsheet then
+        # renders the literal text and evaluates nothing.
+        "CsvCell(value: Text): Text": |-
+            =With(
+                {
+                    flat:
+                        Substitute(
+                            Substitute(Coalesce(value, ""), Char(13), " "),
+                            Char(10),
+                            " "
+                        )
+                },
+                With(
+                    {
+                        safe:
+                            If(
+                                Len(flat) > 0
+                                    && (
+                                        Left(flat, 1) = "="
+                                        || Left(flat, 1) = "+"
+                                        || Left(flat, 1) = "-"
+                                        || Left(flat, 1) = "@"
+                                        || Left(flat, 1) = Char(9)
+                                    ),
+                                Char(39) & flat,
+                                flat
+                            )
+                    },
+                    Char(34)
+                    & Substitute(safe, Char(34), Char(34) & Char(34))
+                    & Char(34)
+                )
+            )
+
+    Properties:
+        BackEnabled: =false
+        ConfirmExit: =false
+
+        # Fixed design surface. The nav rail and content columns are all
+        # expressed against Parent.Width / Parent.Height so the layout still
+        # reflows on a tablet.
+        MinScreenHeight: =640
+        MinScreenWidth: =900
+        SizeBreakpoints: =[900, 1200, 1600]
+
+        # ---------------------------------------------------------------
+        # OnStart. contract.performanceTargets.appLoadSeconds = 3.
+        # The first screen is not painted until OnStart returns, so OnStart
+        # does local work only - no connector call happens here. Every
+        # data-source read is deferred to tmrBootstrap on the Dashboard,
+        # which runs after Set(varAppReady, true).
+        # ---------------------------------------------------------------
+        OnStart: |-
+            =Set(varAppReady, false);
+
+            // Fail closed. The app starts in the least-privileged contract
+            // role and is only ever elevated by an explicit Entra group
+            // match in tmrBootstrap. It must never default to an admin role.
+            Set(varUserRole, nfFallbackRole);
+            Set(varUserRoleRank, 0);
+            Set(varUserRoleResolved, false);
+            Set(varUserEmail, Lower(User().Email));
+            Set(varUserName, User().FullName);
+
+            // Timezone-safe today. varToday is the local instant, varTodayDay
+            // is the bare calendar day used for all band arithmetic, and
+            // varTodayUtc is the matching UTC instant used in DELEGATED
+            // SharePoint date filters.
+            //
+            // These are a CACHE for display and for query bounds only. A
+            // Teams-embedded session lives for days, so they are re-seeded on
+            // every scorecard refresh (ScorecardLoader) and NOTHING writes them
+            // into a record: ApprovalDate is always stamped with DayOnly(Now())
+            // evaluated at the moment of the Patch (R-M3).
+            Set(varToday, DateAdd(Today(), 0));
+            Set(varTodayDay, DayOnly(varToday));
+            Set(varTodayUtc, ToUtcInstant(varTodayDay));
+
+            // Wide sentinels so the due-date range predicate is always
+            // present in the delegated query and never has to be branched on.
+            Set(varDueFromUtc, ToUtcInstant(Date(1900, 1, 1)));
+            Set(varDueToUtc, ToUtcInstant(Date(2999, 12, 31)));
+
+            // PRD 9: seed static reference data from local collections rather
+            // than querying. Concurrent() runs the three seeds in parallel.
+            Concurrent(
+                ClearCollect(
+                    colModules,
+                    Table(
+                        { ModuleName: "Module 1", ModuleCaption: "Administrative and prescribing information", SortIndex: 1 },
+                        { ModuleName: "Module 2", ModuleCaption: "Common technical document summaries", SortIndex: 2 },
+                        { ModuleName: "Module 3", ModuleCaption: "Quality", SortIndex: 3 },
+                        { ModuleName: "Module 4", ModuleCaption: "Nonclinical study reports", SortIndex: 4 },
+                        { ModuleName: "Module 5", ModuleCaption: "Clinical study reports", SortIndex: 5 }
+                    )
+                ),
+                ClearCollect(
+                    colStatuses,
+                    Table(
+                        { StatusName: "Draft",      SortIndex: 1 },
+                        { StatusName: "In Review",  SortIndex: 2 },
+                        { StatusName: "QC Pending", SortIndex: 3 },
+                        { StatusName: "Approved",   SortIndex: 4 },
+                        { StatusName: "Submitted",  SortIndex: 5 },
+                        { StatusName: "Rejected",   SortIndex: 6 }
+                    )
+                ),
+                ClearCollect(
+                    colEscalationTiers,
+                    Table(
+                        { Level: 1, TierName: "OwnerReminder",       OverdueHoursAtLeast: 0,   Recipients: "Owner",                                    Channels: "Teams adaptive card" },
+                        { Level: 2, TierName: "DirectorEscalation",  OverdueHoursAtLeast: 48,  Recipients: "Owner, Regulatory Director",               Channels: "Teams adaptive card, Teams channel post" },
+                        { Level: 3, TierName: "ManagerEscalation",   OverdueHoursAtLeast: 168, Recipients: "Owner, Owner manager, Regulatory Director", Channels: "Teams adaptive card, Email" }
+                    )
+                )
+            );
+
+            // Registry paging state (contract.performanceTargets.galleryPageSize).
+            Set(varRegistryPageSize, nfGalleryPageSize);
+            Set(varRegistryCursor, 0);
+            Set(varRegistryHasMore, true);
+            Set(varRegistryLoading, false);
+            Set(varBoardCursor, 0);
+            Set(varBoardHasMore, true);
+            Set(varBoardLoading, false);
+            // The audit screen pages DESCENDING from the newest row, so its
+            // cursor is seeded from the maximum ID by btnAuditSeedCursor rather
+            // than from 0. A cursor of 0 here would make "ID < 0" match nothing
+            // until that seed runs, which is the correct fail-safe.
+            Set(varAuditCursor, 0);
+            Set(varAuditCursorSeeded, false);
+            Set(varAuditHasMore, true);
+            Set(varAuditLoading, false);
+
+            // Filter state. These MUST be initialised here: every one of them
+            // appears inside a delegated predicate, and an uninitialised
+            // varBoardDueToUtc or varAuditToUtc would make "DueDate < Blank()"
+            // match nothing at all rather than everything.
+            Set(varSearchText, "");
+            Set(varFilterModule, Blank());
+            Set(varFilterStatus, Blank());
+            Set(varFilterOwnerEmail, "");
+            Set(varRegistryExcludeReady, false);
+            Set(varBoardModule, Blank());
+            Set(varBoardDueToUtc, varDueToUtc);
+            Set(varAuditAction, Blank());
+            Set(varAuditActorEmail, "");
+            Set(varAuditDocumentId, "");
+            // Rolling 30-day window by default. An unbounded audit query over a
+            // seven-year retention window is both slow and useless: the answer
+            // an administrator wants is almost always "what happened recently".
+            Set(varAuditFromUtc, ToUtcInstant(DateAdd(varTodayDay, -nfAuditDefaultWindowDays, TimeUnit.Days)));
+            Set(varAuditToUtc, varDueToUtc);
+            Set(varShowDetail, false);
+            Set(varDetailTab, "status");
+            Set(varSelectedDocID, Blank());
+            Set(varSelectedComments, "");
+            Set(varSelectedBoardDoc, Blank());
+            Set(varCfgConfirmTarget, false);
+
+            // Admin configuration defaults. See README "Programme submission
+            // target" - the contract has no configuration list, so the
+            // programme target is an app-level value that the Admin screen
+            // writes through to DocumentRegistry.SubmissionTargetDate.
+            Set(varProgrammeTarget, Blank());
+            Set(varEscalationTier2Hours, 48);
+            Set(varEscalationTier3Hours, 168);
+
+            Set(varScorecardLoaded, false);
+            Set(varScorecardTruncated, false);
+            Set(varReviewDataTruncated, false);
+            Set(varBootstrapDone, false);
+
+            // Role resolution outcome. varRoleResolutionUncertain is set when
+            // Office365Groups.ListGroupMembers returned a full page and the
+            // user was not on it, which is "could not tell", not "not a
+            // member" - see the LIMITATION note in Dashboard.tmrBootstrap.
+            Set(varRoleResolutionUncertain, false);
+
+            // PRD 6.1 / D-04. Recomputed from the resolved role in
+            // tmrBootstrap; false here so that nothing document-level is ever
+            // projected before the role is known.
+            Set(varShowDocumentDetail, false);
+
+            // Registry create / edit panel state.
+            Set(varShowCreate, false);
+            Set(varNextDocumentId, "");
+            Set(varRegistryFiltersDirty, false);
+
+            // Admin escalation preview is built on demand, not per gallery row.
+            Set(varEscPreviewBuilt, false);
+
+            // Anything below this line would delay first paint, so there is
+            // nothing below this line.
+            Set(varAppReady, true)
+
+        OnError: |-
+            =Notify(
+                "ReguFlow error in " & FirstError.Source & ": " & FirstError.Message,
+                NotificationType.Error,
+                6000
+            )

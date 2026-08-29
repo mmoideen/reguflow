@@ -1,0 +1,434 @@
+{
+  "schemaVersion": "1.0.0.0",
+  "name": "ReguFlow-FlowHealthMonitor",
+  "properties": {
+    "displayName": "ReguFlow - Flow Health Monitor (dead man's switch)",
+    "description": "PRD section 9 'Workflow reliability' and contract escalation.deadMansSwitch (mechanism 'heartbeat', heartbeatKey 'Heartbeat|DailyReminder', staleAfterHours 72, notify ITAdmins). MECHANISM: the Daily Reminder writes the heartbeat row in the SystemState list UNCONDITIONALLY at the end of every run, including a run that found nothing to send, so a quiet day is not mistaken for a dead flow. This monitor reads that one row and alerts when it is older than staleAfterHours. The previous implementation polled the Power Automate Management connector for the monitored flow's run history; that connector is PREMIUM, which broke the seeded-licence cost model for the one flow whose entire job is to notice that something stopped working, and it also required the monitor identity to stay a co-owner of the monitored flow. The premium dependency is gone: this flow now uses only SharePoint, Outlook and Teams. WHAT THIS DOES NOT DETECT, stated plainly so nobody reads more into a green result than it carries: DailyReminder writes the heartbeat on EVERY run, including a run whose body scope failed. The heartbeat therefore answers 'is the reminder flow still executing at all', NOT 'did today's run succeed'. A flow that runs and fails every morning keeps a fresh heartbeat and this monitor stays quiet. That is deliberate: writing the heartbeat only on success would raise a false dead man's switch alert on any quiet day - a day with nothing overdue is a successful run that correctly sends nothing - and a false alert that fires on ordinary days is an alert people learn to ignore. The failing-run case is covered by a different signal and must stay covered by it: DailyReminder emails itAdminEmail and terminates as Failed, so a persistently failing run appears in its own run history and in that mailbox. If those two signals are ever consolidated, this monitor becomes the only one and the gap becomes real. FAIL CLOSED: a heartbeat row that is missing, unreadable or unparseable is treated as stale, because a monitor that cannot see the heartbeat is exactly as blind as a flow that stopped writing it. DAYLIGHT SAVING: the staleness window is computed by subtracting the hours in the CONFIGURED TIME ZONE and converting back to UTC, not by subtracting hours from utcNow(). Across the autumn transition a local day is 25 hours, so a raw UTC window silently excluded a run that did happen and would have reported a healthy flow as dead.",
+    "state": "Started",
+    "connectionReferences": {
+      "shared_sharepointonline": {
+        "connectionName": "shared-sharepointonl-reguflow-sharepoint",
+        "source": "Embedded",
+        "id": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+        "tier": "NotSpecified"
+      },
+      "shared_office365": {
+        "connectionName": "shared-office365-reguflow-outlook",
+        "source": "Embedded",
+        "id": "/providers/Microsoft.PowerApps/apis/shared_office365",
+        "tier": "NotSpecified"
+      },
+      "shared_teams": {
+        "connectionName": "shared-teams-reguflow-teams",
+        "source": "Embedded",
+        "id": "/providers/Microsoft.PowerApps/apis/shared_teams",
+        "tier": "NotSpecified"
+      }
+    },
+    "definition": {
+      "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+      "contentVersion": "1.0.0.0",
+      "parameters": {
+        "$connections": { "type": "Object", "defaultValue": {} },
+        "$authentication": { "type": "SecureObject", "defaultValue": {} },
+        "spSiteUrl": {
+          "type": "String",
+          "defaultValue": "https://contoso.sharepoint.com/sites/ReguFlow",
+          "metadata": { "description": "Absolute URL of the ReguFlow SharePoint site." }
+        },
+        "systemStateList": {
+          "type": "String",
+          "defaultValue": "ReguFlow System State",
+          "metadata": { "description": "Contract lists[SystemState].title. Holds the Daily Reminder heartbeat." }
+        },
+        "heartbeatKey": {
+          "type": "String",
+          "defaultValue": "Heartbeat|DailyReminder",
+          "metadata": { "description": "Contract escalation.deadMansSwitch.heartbeatKey. StateKey is indexed and unique, so the read is a single index-served row." }
+        },
+        "itAdminEmail": {
+          "type": "String",
+          "defaultValue": "it-admins@contoso.com",
+          "metadata": { "description": "Contract escalation.deadMansSwitch.notify = ITAdmins." }
+        },
+        "regulatoryDirectorEmail": {
+          "type": "String",
+          "defaultValue": "regulatory.director@contoso.com",
+          "metadata": { "description": "Copied on the hard alert, because three missed days means three days of unsent regulatory reminders." }
+        },
+        "consecutiveFailureThreshold": {
+          "type": "Int",
+          "defaultValue": 3,
+          "metadata": { "description": "Contract escalation.deadMansSwitch.consecutiveFailureThreshold. The monitored flow runs once a day, so this is also the number of missed days the hard alert represents." }
+        },
+        "staleAfterHours": {
+          "type": "Int",
+          "defaultValue": 72,
+          "metadata": { "description": "Contract escalation.deadMansSwitch.staleAfterHours. A heartbeat older than this trips the dead man's switch." }
+        },
+        "warnAfterHours": {
+          "type": "Int",
+          "defaultValue": 26,
+          "metadata": { "description": "Early warning window. 26 rather than 24 gives two hours of slack so a run that started slightly late yesterday is not reported as missing today." }
+        },
+        "registryAppUrl": {
+          "type": "String",
+          "defaultValue": "https://apps.powerapps.com/play/e/default-contoso/a/reguflow-registry",
+          "metadata": { "description": "Deep link to the ReguFlow canvas app." }
+        },
+        "flowTimeZone": {
+          "type": "String",
+          "defaultValue": "Eastern Standard Time",
+          "metadata": { "description": "Windows time zone id matching contract escalation.timezone. Both staleness windows are computed in this zone and converted back to UTC so a daylight saving transition cannot shorten or lengthen them by an hour." }
+        }
+      },
+      "triggers": {
+        "Recurrence_daily_at_09_30_Eastern": {
+          "type": "Recurrence",
+          "description": "Offset 90 minutes after the 08:00 Daily Reminder so a slow but healthy run is never reported as missing. Same explicit time zone, for the same daylight saving reason.",
+          "recurrence": {
+            "frequency": "Day",
+            "interval": 1,
+            "timeZone": "Eastern Standard Time",
+            "startTime": "2026-01-01T09:30:00",
+            "schedule": {
+              "hours": ["9"],
+              "minutes": [30]
+            }
+          }
+        }
+      },
+      "actions": {
+        "Initialize_HardWindowStart": {
+          "type": "InitializeVariable",
+          "description": "staleAfterHours before now, subtracted in the configured zone and converted back to UTC. Across the autumn DST transition this window is a real 73 UTC hours, which is what keeps a run that genuinely happened inside it.",
+          "runAfter": {},
+          "inputs": {
+            "variables": [
+              {
+                "name": "HardWindowStart",
+                "type": "string",
+                "value": "@formatDateTime(convertToUtc(addHours(convertFromUtc(utcNow(), parameters('flowTimeZone')), mul(-1, parameters('staleAfterHours'))), parameters('flowTimeZone')), 'yyyy-MM-ddTHH:mm:ssZ')"
+              }
+            ]
+          }
+        },
+        "Initialize_SoftWindowStart": {
+          "type": "InitializeVariable",
+          "runAfter": { "Initialize_HardWindowStart": ["Succeeded"] },
+          "inputs": {
+            "variables": [
+              {
+                "name": "SoftWindowStart",
+                "type": "string",
+                "value": "@formatDateTime(convertToUtc(addHours(convertFromUtc(utcNow(), parameters('flowTimeZone')), mul(-1, parameters('warnAfterHours'))), parameters('flowTimeZone')), 'yyyy-MM-ddTHH:mm:ssZ')"
+              }
+            ]
+          }
+        },
+        "Try_check_reminder_heartbeat": {
+          "type": "Scope",
+          "runAfter": { "Initialize_SoftWindowStart": ["Succeeded"] },
+          "actions": {
+            "Get_heartbeat_row": {
+              "type": "OpenApiConnection",
+              "description": "Contract lists[SystemState]: StateKey is indexed and unique, so this stays a single-row index-served read for the life of the system.",
+              "runAfter": {},
+              "inputs": {
+                "host": {
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+                  "connectionName": "shared_sharepointonline",
+                  "operationId": "GetItems"
+                },
+                "parameters": {
+                  "dataset": "@parameters('spSiteUrl')",
+                  "table": "@parameters('systemStateList')",
+                  "$filter": "StateKey eq '@{parameters('heartbeatKey')}'",
+                  "$top": 1
+                },
+                "authentication": "@parameters('$authentication')"
+              }
+            },
+            "Compose_heartbeat_utc": {
+              "type": "Compose",
+              "description": "FAIL CLOSED. A missing row, an empty StateValue or an unparseable one all resolve to the 1900 sentinel, which is older than every window and therefore trips the alert. A monitor that cannot read the heartbeat is blind, and blind must read as dead.",
+              "runAfter": { "Get_heartbeat_row": ["Succeeded"] },
+              "inputs": "@if(empty(body('Get_heartbeat_row')?['value']), '1900-01-01T00:00:00Z', string(coalesce(first(body('Get_heartbeat_row')?['value'])?['StateValue'], first(body('Get_heartbeat_row')?['value'])?['UpdatedAt'], '1900-01-01T00:00:00Z')))"
+            },
+            "Compose_heartbeat_age_hours": {
+              "type": "Compose",
+              "runAfter": { "Compose_heartbeat_utc": ["Succeeded"] },
+              "inputs": "@max(0, div(sub(ticks(utcNow()), ticks(outputs('Compose_heartbeat_utc'))), 36000000000))"
+            },
+            "Compose_heartbeat_is_stale": {
+              "type": "Compose",
+              "runAfter": { "Compose_heartbeat_age_hours": ["Succeeded"] },
+              "inputs": "@less(ticks(outputs('Compose_heartbeat_utc')), ticks(variables('HardWindowStart')))"
+            },
+            "Compose_heartbeat_is_late": {
+              "type": "Compose",
+              "runAfter": { "Compose_heartbeat_is_stale": ["Succeeded"] },
+              "inputs": "@less(ticks(outputs('Compose_heartbeat_utc')), ticks(variables('SoftWindowStart')))"
+            },
+            "Condition_heartbeat_is_stale": {
+              "type": "If",
+              "description": "THE DEAD MAN'S SWITCH. The Daily Reminder has not completed a run - of any kind, including one with nothing to send - for staleAfterHours, which at the contract's once-a-day schedule is consecutiveFailureThreshold missed days.",
+              "runAfter": { "Compose_heartbeat_is_late": ["Succeeded"] },
+              "expression": {
+                "and": [{ "equals": ["@outputs('Compose_heartbeat_is_stale')", true] }]
+              },
+              "actions": {
+                "Send_dead_mans_switch_email": {
+                  "type": "OpenApiConnection",
+                  "runAfter": {},
+                  "inputs": {
+                    "host": {
+                      "apiId": "/providers/Microsoft.PowerApps/apis/shared_office365",
+                      "connectionName": "shared_office365",
+                      "operationId": "SendEmailV2"
+                    },
+                    "parameters": {
+                      "emailMessage/To": "@parameters('itAdminEmail')",
+                      "emailMessage/Cc": "@parameters('regulatoryDirectorEmail')",
+                      "emailMessage/Subject": "ACTION REQUIRED: ReguFlow Daily Reminder heartbeat is @{outputs('Compose_heartbeat_age_hours')} hours old",
+                      "emailMessage/Body": "<html><body style=\"font-family:Segoe UI,Arial,sans-serif\"><h3>ReguFlow dead man's switch triggered</h3><p>The ReguFlow Daily Reminder writes a heartbeat to the SystemState list at the end of every run, including runs that found nothing to send. That heartbeat has not been refreshed for @{outputs('Compose_heartbeat_age_hours')} hours, which is at least @{parameters('consecutiveFailureThreshold')} consecutive scheduled runs. No overdue document reminders or escalations have been sent during that period, and no EscalationLevel values have advanced, so a successful run will deliver the backlog rather than skipping it.</p><table cellpadding=\"6\" style=\"border-collapse:collapse\"><tr><td><strong>Heartbeat key</strong></td><td>@{parameters('heartbeatKey')}</td></tr><tr><td><strong>Last heartbeat (UTC)</strong></td><td>@{outputs('Compose_heartbeat_utc')}</td></tr><tr><td><strong>Age</strong></td><td>@{outputs('Compose_heartbeat_age_hours')} hours (threshold @{parameters('staleAfterHours')})</td></tr><tr><td><strong>Window start (UTC)</strong></td><td>@{variables('HardWindowStart')}</td></tr><tr><td><strong>Checked (UTC)</strong></td><td>@{utcNow()}</td></tr></table><p><strong>What to check:</strong> is the Daily Reminder turned off, has its SharePoint or Teams connection expired, is the environment over its API request limits, or has the service account lost write access to the SystemState list? A 1900 heartbeat date means the row has never been written at all, which usually means the SystemState list was not provisioned.</p><p><a href=\"@{parameters('registryAppUrl')}\">Open ReguFlow</a></p></body></html>",
+                      "emailMessage/Importance": "High"
+                    },
+                    "authentication": "@parameters('$authentication')"
+                  }
+                },
+                "Compose_dead_mans_switch_card": {
+                  "type": "Compose",
+                  "runAfter": { "Send_dead_mans_switch_email": ["Succeeded", "Failed", "TimedOut"] },
+                  "inputs": {
+                    "type": "AdaptiveCard",
+                    "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                    "version": "1.4",
+                    "speak": "The ReguFlow daily reminder flow has stopped running.",
+                    "body": [
+                      {
+                        "type": "Container",
+                        "style": "attention",
+                        "bleed": true,
+                        "items": [
+                          {
+                            "type": "TextBlock",
+                            "text": "ReguFlow dead man's switch",
+                            "weight": "Bolder",
+                            "size": "Medium",
+                            "wrap": true
+                          },
+                          {
+                            "type": "TextBlock",
+                            "text": "The Daily Reminder heartbeat has not been refreshed for @{parameters('staleAfterHours')} hours",
+                            "isSubtle": true,
+                            "spacing": "None",
+                            "wrap": true
+                          }
+                        ]
+                      },
+                      {
+                        "type": "FactSet",
+                        "spacing": "Medium",
+                        "facts": [
+                          { "title": "Heartbeat key", "value": "@{parameters('heartbeatKey')}" },
+                          { "title": "Last heartbeat (UTC)", "value": "@{outputs('Compose_heartbeat_utc')}" },
+                          { "title": "Age (hours)", "value": "@{outputs('Compose_heartbeat_age_hours')}" },
+                          { "title": "Threshold (hours)", "value": "@{parameters('staleAfterHours')}" },
+                          { "title": "Window start (UTC)", "value": "@{variables('HardWindowStart')}" },
+                          { "title": "Checked", "value": "@{formatDateTime(convertFromUtc(utcNow(), parameters('flowTimeZone')), 'yyyy-MM-dd HH:mm')} (America/New_York)" }
+                        ]
+                      },
+                      {
+                        "type": "TextBlock",
+                        "text": "No overdue reminders or escalations have been sent for @{outputs('Compose_heartbeat_age_hours')} hours. Check whether the flow is turned off, whether a connection has expired, whether the environment is being throttled, and whether the service account can still write to the SystemState list.",
+                        "wrap": true
+                      }
+                    ],
+                    "actions": [
+                      {
+                        "type": "Action.OpenUrl",
+                        "title": "Open ReguFlow",
+                        "url": "@{parameters('registryAppUrl')}"
+                      }
+                    ]
+                  }
+                },
+                "Post_dead_mans_switch_card_to_IT": {
+                  "type": "OpenApiConnection",
+                  "runAfter": { "Compose_dead_mans_switch_card": ["Succeeded"] },
+                  "inputs": {
+                    "host": {
+                      "apiId": "/providers/Microsoft.PowerApps/apis/shared_teams",
+                      "connectionName": "shared_teams",
+                      "operationId": "PostCardToConversation"
+                    },
+                    "parameters": {
+                      "poster": "Flow bot",
+                      "location": "Chat with Flow bot",
+                      "body": {
+                        "recipient": "@parameters('itAdminEmail')",
+                        "messageBody": "@{string(outputs('Compose_dead_mans_switch_card'))}"
+                      }
+                    },
+                    "authentication": "@parameters('$authentication')"
+                  }
+                }
+              },
+              "else": {
+                "actions": {
+                  "Condition_heartbeat_is_late": {
+                    "type": "If",
+                    "description": "Early warning: the heartbeat exists inside the hard window but has not been refreshed in the last warnAfterHours. One more missed day trips the hard alert, so IT gets a quiet heads-up now rather than a surprise later.",
+                    "runAfter": {},
+                    "expression": {
+                      "and": [{ "equals": ["@outputs('Compose_heartbeat_is_late')", true] }]
+                    },
+                    "actions": {
+                      "Compose_warning_card": {
+                        "type": "Compose",
+                        "runAfter": {},
+                        "inputs": {
+                          "type": "AdaptiveCard",
+                          "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                          "version": "1.4",
+                          "speak": "The ReguFlow daily reminder flow missed today's run.",
+                          "body": [
+                            {
+                              "type": "Container",
+                              "style": "warning",
+                              "bleed": true,
+                              "items": [
+                                {
+                                  "type": "TextBlock",
+                                  "text": "ReguFlow Daily Reminder missed a run",
+                                  "weight": "Bolder",
+                                  "size": "Medium",
+                                  "wrap": true
+                                },
+                                {
+                                  "type": "TextBlock",
+                                  "text": "Early warning, not yet the dead man's switch",
+                                  "isSubtle": true,
+                                  "spacing": "None",
+                                  "wrap": true
+                                }
+                              ]
+                            },
+                            {
+                              "type": "FactSet",
+                              "spacing": "Medium",
+                              "facts": [
+                                { "title": "Heartbeat key", "value": "@{parameters('heartbeatKey')}" },
+                                { "title": "Last heartbeat (UTC)", "value": "@{outputs('Compose_heartbeat_utc')}" },
+                                { "title": "Age (hours)", "value": "@{outputs('Compose_heartbeat_age_hours')}" },
+                                { "title": "Alert threshold (hours)", "value": "@{parameters('staleAfterHours')}" }
+                              ]
+                            },
+                            {
+                              "type": "TextBlock",
+                              "text": "No reminders were delivered in the last @{parameters('warnAfterHours')} hours. If the heartbeat is still not refreshed after @{parameters('staleAfterHours')} hours, the dead man's switch will escalate to IT Admins and the Regulatory Director.",
+                              "wrap": true
+                            }
+                          ],
+                          "actions": [
+                            {
+                              "type": "Action.OpenUrl",
+                              "title": "Open ReguFlow",
+                              "url": "@{parameters('registryAppUrl')}"
+                            }
+                          ]
+                        }
+                      },
+                      "Post_warning_card_to_IT": {
+                        "type": "OpenApiConnection",
+                        "runAfter": { "Compose_warning_card": ["Succeeded"] },
+                        "inputs": {
+                          "host": {
+                            "apiId": "/providers/Microsoft.PowerApps/apis/shared_teams",
+                            "connectionName": "shared_teams",
+                            "operationId": "PostCardToConversation"
+                          },
+                          "parameters": {
+                            "poster": "Flow bot",
+                            "location": "Chat with Flow bot",
+                            "body": {
+                              "recipient": "@parameters('itAdminEmail')",
+                              "messageBody": "@{string(outputs('Compose_warning_card'))}"
+                            }
+                          },
+                          "authentication": "@parameters('$authentication')"
+                        }
+                      }
+                    },
+                    "else": {
+                      "actions": {
+                        "Compose_healthy": {
+                          "type": "Compose",
+                          "description": "Terminal no-op on the healthy path, so run history shows what was evaluated rather than an empty branch.",
+                          "runAfter": {},
+                          "inputs": {
+                            "status": "healthy",
+                            "heartbeatKey": "@parameters('heartbeatKey')",
+                            "lastHeartbeatUtc": "@outputs('Compose_heartbeat_utc')",
+                            "ageHours": "@outputs('Compose_heartbeat_age_hours')",
+                            "staleAfterHours": "@parameters('staleAfterHours')",
+                            "hardWindowStartUtc": "@variables('HardWindowStart')",
+                            "softWindowStartUtc": "@variables('SoftWindowStart')",
+                            "checkedUtc": "@{utcNow()}"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "Catch_check_reminder_heartbeat": {
+          "type": "Scope",
+          "description": "A monitor that fails silently is worse than no monitor. If the SystemState read itself fails - expired connection, list not provisioned, environment throttling - IT is told that the dead man's switch is blind, which is itself an actionable alert.",
+          "runAfter": { "Try_check_reminder_heartbeat": ["Failed", "TimedOut"] },
+          "actions": {
+            "Compose_monitor_failure": {
+              "type": "Compose",
+              "runAfter": {},
+              "inputs": "@result('Try_check_reminder_heartbeat')"
+            },
+            "Send_monitor_failure_email": {
+              "type": "OpenApiConnection",
+              "runAfter": { "Compose_monitor_failure": ["Succeeded"] },
+              "inputs": {
+                "host": {
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_office365",
+                  "connectionName": "shared_office365",
+                  "operationId": "SendEmailV2"
+                },
+                "parameters": {
+                  "emailMessage/To": "@parameters('itAdminEmail')",
+                  "emailMessage/Subject": "ReguFlow Flow Health Monitor could not read the Daily Reminder heartbeat",
+                  "emailMessage/Body": "<html><body style=\"font-family:Segoe UI,Arial,sans-serif\"><p>The ReguFlow dead man's switch could not read the heartbeat row from the SystemState list, so it is currently blind. This is NOT a report that the Daily Reminder failed - it is a report that the monitor cannot tell.</p><p>Most likely causes: the SharePoint connection has expired, the SystemState list has not been provisioned, or the environment is being throttled.</p><pre style=\"white-space:pre-wrap\">@{string(outputs('Compose_monitor_failure'))}</pre></body></html>",
+                  "emailMessage/Importance": "High"
+                },
+                "authentication": "@parameters('$authentication')"
+              }
+            },
+            "Terminate_monitor_blind": {
+              "type": "Terminate",
+              "runAfter": { "Send_monitor_failure_email": ["Succeeded", "Failed", "TimedOut"] },
+              "inputs": {
+                "runStatus": "Failed",
+                "runError": {
+                  "code": "ReguFlowHealthMonitorBlind",
+                  "message": "The heartbeat row could not be read, so the health of the Daily Reminder is unknown. IT has been notified and the run is marked Failed so the gap is visible in run history."
+                }
+              }
+            }
+          }
+        }
+      },
+      "outputs": {}
+    }
+  }
+}

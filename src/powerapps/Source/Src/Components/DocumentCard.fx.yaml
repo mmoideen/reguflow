@@ -1,0 +1,186 @@
+# =============================================================================
+# DocumentCard - one document on the review board (PRD 6.2)
+#
+# Shows name, module, owner, status badge and due date. The left stripe uses
+# contract.dueDateBands via DueBandLabel() / DueBandColor(): red overdue,
+# yellow due today through today+2, green beyond, and a document in a ready
+# status is shown as complete rather than being flagged.
+#
+# The badge is drawn here with StatusFill() / StatusTextColor() rather than by
+# embedding the StatusBadge component: canvas apps do not allow a component to
+# contain another component. Both routes read the same functions, so the
+# colours cannot drift apart.
+# =============================================================================
+DocumentCard As component:
+    CustomProperties:
+        DocumentIdText:
+            PropertyKind: Input
+            DisplayName: Document ID
+            Description: The contract DocumentID, format REG-YYYY-NNNN.
+            DataType: Text
+        DocumentName:
+            PropertyKind: Input
+            DisplayName: Document name
+            Description: The document title.
+            DataType: Text
+        ModuleName:
+            PropertyKind: Input
+            DisplayName: Module
+            Description: One of Module 1 through Module 5.
+            DataType: Text
+        OwnerName:
+            PropertyKind: Input
+            DisplayName: Owner
+            Description: Display name of the document owner.
+            DataType: Text
+        StatusName:
+            PropertyKind: Input
+            DisplayName: Status
+            Description: One of the contract Status choices.
+            DataType: Text
+        DueDay:
+            PropertyKind: Input
+            DisplayName: Due date
+            Description: Due date as a bare calendar day, already corrected for the SharePoint UTC offset by SpDay().
+            DataType: Date
+        TodayDay:
+            PropertyKind: Input
+            DisplayName: Today
+            Description: The current calendar day, passed in so the band arithmetic has no hidden dependency on app state.
+            DataType: Date
+        IsSelected:
+            PropertyKind: Input
+            DisplayName: Is selected
+            Description: True when this card is the one currently open in the move panel.
+            DataType: Boolean
+        OnSelect:
+            PropertyKind: Event
+            DisplayName: OnSelect
+            Description: Raised when the card is activated.
+            ReturnType: None
+            Parameters: []
+
+    Properties:
+        Width: =198
+        Height: =86
+        AccessAppScope: =true
+        DocumentIdText: ="REG-2026-0001"
+        DocumentName: ="Document name"
+        ModuleName: ="Module 1"
+        OwnerName: ="Unassigned"
+        StatusName: ="Draft"
+        DueDay: =Today()
+        TodayDay: =Today()
+        IsSelected: =false
+        OnSelect: =false
+
+    Children:
+        - cardSurface As rectangle:
+            Properties:
+                X: =0
+                Y: =0
+                Width: =Parent.Width
+                Height: =Parent.Height
+                Fill: =nfColorSurface
+                BorderColor: |-
+                    =If(IsSelected, nfColorBrand, nfColorBorder)
+                BorderThickness: |-
+                    =If(IsSelected, 2, 1)
+
+        - cardBandStripe As rectangle:
+            Properties:
+                X: =0
+                Y: =0
+                Width: =4
+                Height: =Parent.Height
+                Fill: |-
+                    =DueBandColor(DueBandLabel(DueDay, StatusName, TodayDay))
+
+        - cardName As label:
+            Properties:
+                X: =12
+                Y: =6
+                Width: =Parent.Width - 20
+                Height: =30
+                Size: =10
+                FontWeight: =FontWeight.Semibold
+                Color: =nfColorTextPrimary
+                Text: =DocumentName
+
+        - cardMeta As label:
+            Properties:
+                X: =12
+                Y: =34
+                Width: =Parent.Width - 20
+                Height: =16
+                Size: =8
+                Color: =nfColorTextSecondary
+                Text: |-
+                    =DocumentIdText & "  |  " & ModuleName
+
+        - cardOwner As label:
+            Properties:
+                X: =12
+                Y: =50
+                Width: =Parent.Width - 20
+                Height: =16
+                Size: =8
+                Color: =nfColorTextSecondary
+                Text: |-
+                    ="Owner: " & Coalesce(OwnerName, "Unassigned")
+
+        - cardBadge As rectangle:
+            Properties:
+                X: =12
+                Y: =66
+                Width: =84
+                Height: =16
+                Fill: =StatusFill(StatusName)
+
+        - cardBadgeText As label:
+            Properties:
+                X: =12
+                Y: =66
+                Width: =84
+                Height: =16
+                Align: =Align.Center
+                VerticalAlign: =VerticalAlign.Middle
+                Size: =7
+                FontWeight: =FontWeight.Semibold
+                Color: =StatusTextColor(StatusName)
+                Text: =StatusName
+
+        - cardDue As label:
+            Properties:
+                X: =Parent.Width - 100
+                Y: =66
+                Width: =92
+                Height: =16
+                Align: =Align.Right
+                VerticalAlign: =VerticalAlign.Middle
+                Size: =7
+                Color: |-
+                    =DueBandColor(DueBandLabel(DueDay, StatusName, TodayDay))
+                Text: |-
+                    =If(
+                        IsBlank(DueDay),
+                        "No due date",
+                        Text(DueDay, "[$-en-US]yyyy-mm-dd")
+                    )
+
+        - cardHitTarget As button:
+            Properties:
+                X: =0
+                Y: =0
+                Width: =Parent.Width
+                Height: =Parent.Height
+                Text: =""
+                Fill: =RGBA(0, 0, 0, 0)
+                HoverFill: =RGBA(15, 108, 189, 0.06)
+                PressedFill: =RGBA(15, 108, 189, 0.12)
+                BorderThickness: =0
+                FocusedBorderThickness: =2
+                AccessibleLabel: |-
+                    =DocumentName & ", " & ModuleName & ", status " & StatusName
+                    & ", " & DueBandText(DueBandLabel(DueDay, StatusName, TodayDay))
+                OnSelect: =OnSelect()

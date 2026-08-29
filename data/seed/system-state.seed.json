@@ -1,0 +1,14 @@
+[
+  {
+    "StateKey": "ModuleCompletionPosted|Module 1",
+    "StateValue": "2026-08-12|18 of 18 ready",
+    "UpdatedAt": "2026-08-12T20:14:03Z",
+    "UpdatedBy": "ReguFlow-ModuleCompletion"
+  },
+  {
+    "StateKey": "Heartbeat|DailyReminder",
+    "StateValue": "Succeeded|14 notified|5 tier1|5 tier2|4 tier3",
+    "UpdatedAt": "2026-08-28T12:02:31Z",
+    "UpdatedBy": "ReguFlow-DailyReminder"
+  }
+]

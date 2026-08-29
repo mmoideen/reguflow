@@ -1,0 +1,749 @@
+# =============================================================================
+# Dashboard - readiness scorecard (PRD 3.2.3, 6.1, 6.2)
+#
+# This is the app's first screen and therefore also its bootstrap host:
+# tmrBootstrap performs the connector work that App.OnStart deliberately does
+# not do, so that first paint stays inside the 3 second budget in
+# contract.performanceTargets.appLoadSeconds.
+#
+# Executives can see this screen and nothing else (contract.roles.Executives
+# .screens = ["Dashboard"]). Document Reviewers cannot see it at all and are
+# forwarded to Review as soon as their role resolves.
+# =============================================================================
+Dashboard As screen:
+    Properties:
+        Fill: =nfColorPageBg
+        LoadingSpinner: =If(varAppReady && varScorecardLoaded, LoadingSpinner.None, LoadingSpinner.Controls)
+        OnVisible: |-
+            =// Defence in depth only. The real boundary is the SharePoint list
+            // permission set in contract.roles - a reviewer who reaches this
+            // screen still cannot read anything they are not entitled to.
+            If(
+                varUserRoleResolved && !RoleCanSeeScreen(varUserRole, "Dashboard"),
+                Navigate(Review, ScreenTransition.None)
+            )
+
+    Children:
+        # ------------------------------------------------------------------
+        # Navigation rail. Buttons are shown per contract.roles[].screens.
+        # ------------------------------------------------------------------
+        - navRail As rectangle:
+            Properties:
+                X: =0
+                Y: =0
+                Width: =200
+                Height: =Parent.Height
+                Fill: =RGBA(255, 255, 255, 1)
+                BorderColor: =nfColorBorder
+                BorderThickness: =1
+
+        - navBrand As label:
+            Properties:
+                X: =20
+                Y: =20
+                Width: =160
+                Height: =32
+                Text: ="ReguFlow"
+                Color: =nfColorBrand
+                Size: =18
+                FontWeight: =FontWeight.Bold
+
+        - navSubtitle As label:
+            Properties:
+                X: =20
+                Y: =50
+                Width: =160
+                Height: =36
+                Text: |-
+                    ="Signed in as " & varUserName
+                Color: =nfColorTextSecondary
+                Size: =9
+                AccessibleLabel: |-
+                    ="Signed in as " & varUserName & ", role " & varUserRole
+
+        - navDashboard As button:
+            Properties:
+                X: =12
+                Y: =104
+                Width: =176
+                Height: =40
+                Text: ="Dashboard"
+                Align: =Align.Left
+                PaddingLeft: =16
+                Fill: =nfColorBrand
+                Color: =nfColorOnAccent
+                HoverFill: =nfColorBrandDark
+                BorderThickness: =0
+                Visible: |-
+                    =RoleCanSeeScreen(varUserRole, "Dashboard")
+                OnSelect: =Navigate(Dashboard, ScreenTransition.None)
+
+        - navRegistry As button:
+            Properties:
+                X: =12
+                Y: =150
+                Width: =176
+                Height: =40
+                Text: ="Registry"
+                Align: =Align.Left
+                PaddingLeft: =16
+                Fill: =RGBA(255, 255, 255, 1)
+                Color: =nfColorTextPrimary
+                HoverFill: =nfColorSurfaceAlt
+                BorderColor: =nfColorBorder
+                BorderThickness: =1
+                Visible: |-
+                    =RoleCanSeeScreen(varUserRole, "Registry")
+                OnSelect: =Navigate(Registry, ScreenTransition.None)
+
+        - navReview As button:
+            Properties:
+                X: =12
+                Y: =196
+                Width: =176
+                Height: =40
+                Text: ="Review board"
+                Align: =Align.Left
+                PaddingLeft: =16
+                Fill: =RGBA(255, 255, 255, 1)
+                Color: =nfColorTextPrimary
+                HoverFill: =nfColorSurfaceAlt
+                BorderColor: =nfColorBorder
+                BorderThickness: =1
+                Visible: |-
+                    =RoleCanSeeScreen(varUserRole, "Review")
+                OnSelect: =Navigate(Review, ScreenTransition.None)
+
+        - navAdmin As button:
+            Properties:
+                X: =12
+                Y: =242
+                Width: =176
+                Height: =40
+                Text: ="Admin"
+                Align: =Align.Left
+                PaddingLeft: =16
+                Fill: =RGBA(255, 255, 255, 1)
+                Color: =nfColorTextPrimary
+                HoverFill: =nfColorSurfaceAlt
+                BorderColor: =nfColorBorder
+                BorderThickness: =1
+                Visible: |-
+                    =RoleCanSeeScreen(varUserRole, "Admin")
+                OnSelect: =Navigate(Admin, ScreenTransition.None)
+
+        # ------------------------------------------------------------------
+        # Header
+        # ------------------------------------------------------------------
+        - dashTitle As label:
+            Properties:
+                X: =228
+                Y: =24
+                Width: =520
+                Height: =36
+                Text: ="Submission readiness"
+                Size: =22
+                FontWeight: =FontWeight.Semibold
+                Color: =nfColorTextPrimary
+                Role: =TextRole.Heading1
+
+        - dashSubtitle As label:
+            Properties:
+                X: =228
+                Y: =60
+                Width: =620
+                Height: =24
+                Text: |-
+                    ="Readiness is the share of registry documents in an Approved or Submitted status."
+                Size: =10
+                Color: =nfColorTextSecondary
+
+        - dashRefreshedAt As label:
+            Properties:
+                X: =Parent.Width - 300
+                Y: =28
+                Width: =272
+                Height: =24
+                Align: =Align.Right
+                Size: =9
+                Color: =nfColorTextSecondary
+                Text: |-
+                    =If(
+                        varScorecardLoaded,
+                        "Auto-refreshes every 30 seconds. Last refresh " & Text(varScorecardRefreshedAt, DateTimeFormat.ShortTime),
+                        "Loading registry..."
+                    )
+
+        # Role resolution could not be confirmed. This is NOT the same as
+        # "you are not a member": Office365Groups.ListGroupMembers returns one
+        # page, so a user who sits past the page boundary of a large group used
+        # to be silently demoted to the Executives fallback and lose Registry
+        # and Review with no error at all (R-M5).
+        - dashRoleBanner As label:
+            Properties:
+                X: =228
+                Y: =88
+                Width: =Parent.Width - 256
+                Height: =32
+                Visible: =varRoleResolutionUncertain
+                Fill: =RGBA(255, 244, 206, 1)
+                Color: =nfColorWarning
+                Size: =10
+                PaddingLeft: =12
+                Text: |-
+                    ="We could not confirm your ReguFlow role: at least one role group is larger than one page of members, so your membership could not be checked. You are seeing the least-privileged view (" & varUserRole & "). Ask an administrator to confirm your group membership - do not assume this is your real access level."
+
+        - dashTruncationBanner As label:
+            Properties:
+                X: =228
+                Y: =If(varRoleResolutionUncertain, 124, 88)
+                Width: =Parent.Width - 256
+                Height: =32
+                Visible: |-
+                    =varScorecardTruncated || varReviewDataTruncated
+                Fill: =RGBA(253, 236, 234, 1)
+                Color: =nfColorDanger
+                Size: =10
+                PaddingLeft: =12
+                Text: |-
+                    =// The banner reports what the EMPIRICAL probe in
+                    // ScorecardLoader found - the server still had rows past the
+                    // last one we received - so it fires whatever the app's real
+                    // data row limit turns out to be. It never compares a count
+                    // against the contract constant, which is how this banner
+                    // used to be unable to fire at all (R-C3).
+                    If(
+                        varScorecardTruncated && varReviewDataTruncated,
+                        "The Document Registry AND Review Assignments both returned fewer rows than the lists hold. Readiness below is computed over an incomplete set, and review sign-off checks may wrongly fail. Raise the app's data row limit (Settings > General > Data row limit) or move the scorecard to a Power BI aggregate.",
+                        varScorecardTruncated,
+                        "The Document Registry returned fewer rows than the list holds, so the readiness figures below are computed over an incomplete set and are biased UPWARD - the rows that were dropped are the newest and least complete. Raise the app's data row limit (Settings > General > Data row limit).",
+                        "Review Assignments returned fewer rows than the list holds. Sign-off checks may wrongly report that a document has no approved review. Raise the app's data row limit (Settings > General > Data row limit)."
+                    )
+
+        # ------------------------------------------------------------------
+        # Readiness gauge (component instance)
+        # ------------------------------------------------------------------
+        - cardGauge As rectangle:
+            Properties:
+                X: =228
+                Y: |-
+                    =96
+                    + If(varRoleResolutionUncertain, 36, 0)
+                    + If(varScorecardTruncated || varReviewDataTruncated, 36, 0)
+                Width: =320
+                Height: =300
+                Fill: =nfColorSurface
+                BorderColor: =nfColorBorder
+                BorderThickness: =1
+
+        - lblGaugeHeading As label:
+            Properties:
+                X: =cardGauge.X + 20
+                Y: =cardGauge.Y + 16
+                Width: =280
+                Height: =24
+                Text: ="Overall readiness"
+                FontWeight: =FontWeight.Semibold
+                Size: =12
+                Color: =nfColorTextPrimary
+
+        - cmpReadinessGauge As ReadinessGauge:
+            Properties:
+                X: =cardGauge.X + 40
+                Y: =cardGauge.Y + 48
+                Width: =240
+                Height: =200
+                Percentage: =varOverallReadiness
+                OnSelect: |-
+                    =// PRD 6.2: clicking the gauge opens the Registry filtered
+                    // to everything that is not yet in a ready status.
+                    If(
+                        RoleCanSeeScreen(varUserRole, "Registry"),
+                        Set(varFilterModule, Blank());
+                        Set(varFilterStatus, Blank());
+                        Set(varFilterOwnerEmail, "");
+                        Set(varSearchText, "");
+                        Set(varDueFromUtc, ToUtcInstant(Date(1900, 1, 1)));
+                        Set(varDueToUtc, ToUtcInstant(Date(2999, 12, 31)));
+                        Set(varRegistryExcludeReady, true);
+
+                        // Clearing the filter VARIABLES is not enough. Registry
+                        // .OnVisible only re-queries when colRegistryPage is
+                        // empty, so a previously module-filtered page was left
+                        // in place and presented as "all open documents"
+                        // (R-M4). Drop the page and rewind the cursor so the
+                        // arriving screen has no choice but to re-query.
+                        Clear(colRegistryPage);
+                        Set(varRegistryCursor, 0);
+                        Set(varRegistryHasMore, true);
+
+                        // Tells Registry.OnVisible to Reset() its filter
+                        // controls too, so the dropdowns do not keep showing a
+                        // selection that is no longer being applied.
+                        Set(varRegistryFiltersDirty, true);
+                        Set(varShowDetail, false);
+
+                        Navigate(Registry, ScreenTransition.None),
+                        Notify("Your role does not have access to the document registry.", NotificationType.Information)
+                    )
+
+        - lblGaugeCounts As label:
+            Properties:
+                X: =cardGauge.X + 20
+                Y: =cardGauge.Y + 252
+                Width: =280
+                Height: =32
+                Align: =Align.Center
+                Size: =10
+                Color: =nfColorTextSecondary
+                Text: |-
+                    =If(
+                        varTotalDocs > 0,
+                        varReadyDocs & " of " & varTotalDocs & " documents approved or submitted",
+                        "No documents in the registry yet"
+                    )
+
+        # ------------------------------------------------------------------
+        # Module progress bars (component instance)
+        # ------------------------------------------------------------------
+        - cardModules As rectangle:
+            Properties:
+                X: =cardGauge.X + cardGauge.Width + 16
+                Y: =cardGauge.Y
+                Width: =Parent.Width - (cardGauge.X + cardGauge.Width + 16) - 28
+                Height: =300
+                Fill: =nfColorSurface
+                BorderColor: =nfColorBorder
+                BorderThickness: =1
+
+        - lblModulesHeading As label:
+            Properties:
+                X: =cardModules.X + 20
+                Y: =cardModules.Y + 16
+                Width: =400
+                Height: =24
+                Text: ="Readiness by eCTD module"
+                FontWeight: =FontWeight.Semibold
+                Size: =12
+                Color: =nfColorTextPrimary
+
+        - cmpModuleProgressBars As ModuleProgressBars:
+            Properties:
+                X: =cardModules.X + 20
+                Y: =cardModules.Y + 48
+                Width: =cardModules.Width - 40
+                Height: =236
+                ModuleData: =colModuleReadiness
+
+        # ------------------------------------------------------------------
+        # Critical path alerts (contract.readinessScoring.criticalPathAlert)
+        # ------------------------------------------------------------------
+        - cardCritical As rectangle:
+            Properties:
+                X: =228
+                Y: =cardGauge.Y + 316
+                Width: =(Parent.Width - 256) / 2 - 8
+                Height: =Parent.Height - (cardGauge.Y + 316) - 24
+                Fill: =nfColorSurface
+                BorderColor: =nfColorBorder
+                BorderThickness: =1
+
+        - lblCriticalHeading As label:
+            Properties:
+                X: =cardCritical.X + 20
+                Y: =cardCritical.Y + 16
+                Width: =cardCritical.Width - 40
+                Height: =24
+                Text: ="Critical path alerts"
+                FontWeight: =FontWeight.Semibold
+                Size: =12
+                Color: =nfColorTextPrimary
+
+        - lblCriticalRule As label:
+            Properties:
+                X: =cardCritical.X + 20
+                Y: =cardCritical.Y + 40
+                Width: =cardCritical.Width - 40
+                Height: =30
+                Size: =9
+                Color: =nfColorTextSecondary
+                Text: |-
+                    ="Both conditions must hold: readiness under " & nfCriticalReadinessBelowPercent & "% and fewer than " & nfCriticalDaysToTargetBelow & " days to the earliest submission target. Empty modules are excluded."
+
+        - lblCriticalEmpty As label:
+            Properties:
+                X: =cardCritical.X + 20
+                Y: =cardCritical.Y + 80
+                Width: =cardCritical.Width - 40
+                Height: =40
+                Size: =10
+                Color: =nfColorSuccess
+                Visible: =CountRows(galCriticalPath.AllItems) = 0
+                Text: ="No module is currently on the critical path."
+
+        - galCriticalPath As gallery.galleryVertical:
+            Properties:
+                X: =cardCritical.X + 12
+                Y: =cardCritical.Y + 76
+                Width: =cardCritical.Width - 24
+                Height: =cardCritical.Height - 92
+                TemplateSize: =64
+                TemplatePadding: =4
+                ShowScrollbar: =true
+                Items: |-
+                    =// contract.readinessScoring.criticalPathAlert:
+                    //   moduleReadinessBelowPercent 50, daysToSubmissionTargetBelow 30,
+                    //   requiresBothConditions true, excludesEmptyModules true.
+                    // colModuleReadiness is already an in-memory projection, so no
+                    // delegation applies here and ReadinessPercent() has already
+                    // guarded the divide-by-zero case (it returns Blank for an
+                    // empty module, which IsApplicable also excludes).
+                    Sort(
+                        Filter(
+                            colModuleReadiness,
+                            IsApplicable,
+                            !IsBlank(ReadinessPct),
+                            ReadinessPct < nfCriticalReadinessBelowPercent,
+                            !IsBlank(DaysToTarget),
+                            DaysToTarget < nfCriticalDaysToTargetBelow
+                        ),
+                        DaysToTarget,
+                        SortOrder.Ascending
+                    )
+            Children:
+                - critStripe As rectangle:
+                    Properties:
+                        X: =0
+                        Y: =0
+                        Width: =4
+                        Height: =56
+                        Fill: =nfColorDanger
+
+                - critModule As label:
+                    Properties:
+                        X: =16
+                        Y: =4
+                        Width: =Parent.TemplateWidth - 32
+                        Height: =22
+                        Size: =11
+                        FontWeight: =FontWeight.Semibold
+                        Color: =nfColorTextPrimary
+                        Text: |-
+                            =ThisItem.ModuleName & " - " & Text(ThisItem.ReadinessPct, "[$-en-US]0") & "% ready"
+
+                - critDetail As label:
+                    Properties:
+                        X: =16
+                        Y: =26
+                        Width: =Parent.TemplateWidth - 32
+                        Height: =28
+                        Size: =9
+                        Color: =nfColorTextSecondary
+                        Text: |-
+                            =ThisItem.ApprovedCount & " of " & ThisItem.TotalCount & " documents ready. "
+                            & ThisItem.DaysToTarget & " days to target " & Text(ThisItem.EarliestTargetDay, "[$-en-US]yyyy-mm-dd")
+
+        # ------------------------------------------------------------------
+        # Top 5 overdue documents (contract.readinessScoring.topOverdueCount)
+        # ------------------------------------------------------------------
+        - cardOverdue As rectangle:
+            Properties:
+                X: =cardCritical.X + cardCritical.Width + 16
+                Y: =cardCritical.Y
+                Width: =cardCritical.Width
+                Height: =cardCritical.Height
+                Fill: =nfColorSurface
+                BorderColor: =nfColorBorder
+                BorderThickness: =1
+
+        - lblOverdueHeading As label:
+            Properties:
+                X: =cardOverdue.X + 20
+                Y: =cardOverdue.Y + 16
+                Width: =cardOverdue.Width - 40
+                Height: =24
+                Text: |-
+                    =If(
+                        varShowDocumentDetail,
+                        "Top " & nfTopOverdueCount & " overdue documents",
+                        "Overdue by module"
+                    )
+                FontWeight: =FontWeight.Semibold
+                Size: =12
+                Color: =nfColorTextPrimary
+
+        # PRD 6.1: executives get counts, not a per-owner leaderboard. The
+        # aggregate is the only figure they are entitled to, so it is stated
+        # plainly rather than left to be inferred from a list of names.
+        - lblOverdueTotal As label:
+            Properties:
+                X: =cardOverdue.X + 20
+                Y: =cardOverdue.Y + 38
+                Width: =cardOverdue.Width - 40
+                Height: =20
+                Size: =9
+                Color: =nfColorTextSecondary
+                Text: |-
+                    =With(
+                        {
+                            n:
+                                CountRows(
+                                    Filter(
+                                        colScorecard,
+                                        !IsReady,
+                                        !IsBlank(DueDay),
+                                        DueDay < varTodayDay
+                                    )
+                                )
+                        },
+                        n & " of " & varTotalDocs & " documents are past their due date"
+                    )
+
+        - lblOverdueEmpty As label:
+            Properties:
+                X: =cardOverdue.X + 20
+                Y: =cardOverdue.Y + 76
+                Width: =cardOverdue.Width - 40
+                Height: =40
+                Size: =10
+                Color: =nfColorSuccess
+                Visible: =CountRows(galTopOverdue.AllItems) = 0
+                Text: ="Nothing is overdue."
+
+        - galTopOverdue As gallery.galleryVertical:
+            Properties:
+                X: =cardOverdue.X + 12
+                Y: =cardOverdue.Y + 66
+                Width: =cardOverdue.Width - 24
+                Height: =cardOverdue.Height - 82
+                TemplateSize: =56
+                TemplatePadding: =4
+                ShowScrollbar: =true
+                Items: |-
+                    =// In-memory over colScorecard, which tmrBootstrap loaded with a
+                    // single projection query. Documents in a ready status are never
+                    // flagged overdue (contract.dueDateBands.excludedStatuses).
+                    FirstN(
+                        Sort(
+                            Filter(
+                                colScorecard,
+                                !IsReady,
+                                !IsBlank(DueDay),
+                                DueDay < varTodayDay
+                            ),
+                            DueDay,
+                            SortOrder.Ascending
+                        ),
+                        nfTopOverdueCount
+                    )
+            Children:
+                - ovStripe As rectangle:
+                    Properties:
+                        X: =0
+                        Y: =0
+                        Width: =4
+                        Height: =48
+                        Fill: =nfColorDanger
+
+                # PRD 6.1 / DEVIATIONS D-04. Without a role gate this gallery is
+                # a per-owner missed-deadline leaderboard - document id, name,
+                # module, OWNER and status for the five worst documents - which
+                # is exactly the executive visibility D-04's rationale refuses
+                # them the audit log for (sec M1 / R-M12). For a role with no
+                # document-level entitlement the row carries the module and how
+                # late it is, and nothing that identifies a document or a person.
+                # The identifying fields are not merely hidden here: they were
+                # never projected into that user's collection at all.
+                - ovName As label:
+                    Properties:
+                        X: =16
+                        Y: =2
+                        Width: =Parent.TemplateWidth - 140
+                        Height: =22
+                        Size: =11
+                        Color: =nfColorTextPrimary
+                        Text: |-
+                            =If(
+                                varShowDocumentDetail,
+                                ThisItem.DocumentID & "  " & ThisItem.DocumentName,
+                                ThisItem.ModuleName
+                            )
+
+                - ovMeta As label:
+                    Properties:
+                        X: =16
+                        Y: =24
+                        Width: =Parent.TemplateWidth - 140
+                        Height: =20
+                        Size: =9
+                        Color: =nfColorTextSecondary
+                        Text: |-
+                            =If(
+                                varShowDocumentDetail,
+                                ThisItem.ModuleName & "  |  " & Coalesce(ThisItem.OwnerName, "Unassigned") & "  |  " & ThisItem.StatusName,
+                                "Document and owner detail is not shown in the executive view."
+                            )
+
+                - ovDays As label:
+                    Properties:
+                        X: =Parent.TemplateWidth - 124
+                        Y: =12
+                        Width: =116
+                        Height: =24
+                        Align: =Align.Right
+                        Size: =11
+                        FontWeight: =FontWeight.Semibold
+                        Color: =nfColorDanger
+                        Text: |-
+                            =DateDiff(ThisItem.DueDay, varTodayDay, TimeUnit.Days) & " days overdue"
+
+        # ------------------------------------------------------------------
+        # The scorecard loader now lives in a shared component that every
+        # screen hosts, so the projection and its 30 second refresh follow the
+        # user instead of staying behind on this screen (R-H6, R-M3).
+        # See Components/ScorecardLoader.fx.yaml.
+        # ------------------------------------------------------------------
+        - cmpScorecardLoader As ScorecardLoader:
+            Properties:
+                X: =-400
+                Y: =-400
+                Width: =1
+                Height: =1
+                Visible: =false
+                Active: =true
+
+        # ------------------------------------------------------------------
+        # Bootstrap timer: runs once, straight after first paint. Resolves the
+        # Entra role and nothing else - the scorecard is the component's job.
+        # ------------------------------------------------------------------
+        - tmrBootstrap As timer:
+            Properties:
+                X: =-400
+                Y: =-400
+                Width: =1
+                Height: =1
+                Visible: =false
+                Duration: =50
+                Repeat: =false
+                AutoStart: =true
+                Start: =varAppReady && !varBootstrapDone
+                OnTimerEnd: |-
+                    =// ---- Entra role resolution -------------------------------
+                    // Resolved once per session and cached in varUserRole.
+                    // Fails closed: any error, any missing group, or no match at
+                    // all leaves the least-privileged contract role in place.
+                    IfError(
+                        ClearCollect(colTenantGroups, Office365Groups.ListGroups().value),
+                        Clear(colTenantGroups)
+                    );
+
+                    // Only groups that actually resolved to an id are probed, so
+                    // ListGroupMembers is never called with a blank id.
+                    IfError(
+                        ClearCollect(
+                            colRoleGroupIds,
+                            Filter(
+                                ForAll(
+                                    nfRoleGroups As rg,
+                                    {
+                                        RoleKey: rg.RoleKey,
+                                        Rank: rg.Rank,
+                                        Gid:
+                                            LookUp(
+                                                colTenantGroups,
+                                                Lower(displayName) = Lower(rg.EntraGroup),
+                                                id
+                                            )
+                                    }
+                                ),
+                                !IsBlank(Gid)
+                            )
+                        ),
+                        Clear(colRoleGroupIds)
+                    );
+
+                    // LIMITATION: Office365Groups.ListGroupMembers returns ONE
+                    // PAGE. There is no paging parameter on the connector action
+                    // and no way to follow @odata.nextLink from Power Fx, so a
+                    // member who sits past the page boundary of a large group
+                    // simply is not in the response. That used to be
+                    // indistinguishable from "not a member": the user was
+                    // silently demoted to the Executives fallback and lost
+                    // Registry and Review with no error at all (R-M5).
+                    //
+                    // PageWasFull records the difference. A response of exactly
+                    // nfGroupMemberPageSize rows means there may be members we
+                    // never saw, so the answer is "could not tell", not "no" -
+                    // and the Dashboard says so instead of pretending.
+                    //
+                    // The supported fix is to stop asking this connector at all:
+                    // a Power Automate flow calling Microsoft Graph
+                    // /me/memberOf returns every group the caller belongs to in
+                    // one authenticated, fully paged request, and it works for
+                    // pure Entra security groups too. See README section 5.
+                    IfError(
+                        ClearCollect(
+                            colRoleMatches,
+                            ForAll(
+                                colRoleGroupIds As g,
+                                With(
+                                    { members: Office365Groups.ListGroupMembers(g.Gid).value },
+                                    {
+                                        RoleKey: g.RoleKey,
+                                        Rank: g.Rank,
+                                        IsMember:
+                                            CountRows(
+                                                Filter(
+                                                    members,
+                                                    Lower(Coalesce(mail, "")) = varUserEmail
+                                                        || Lower(Coalesce(userPrincipalName, "")) = varUserEmail
+                                                )
+                                            ) > 0,
+                                        PageWasFull: CountRows(members) >= nfGroupMemberPageSize
+                                    }
+                                )
+                            )
+                        ),
+                        Clear(colRoleMatches)
+                    );
+
+                    // Most privileged group the user is actually in; the fallback
+                    // is the least privileged contract role, never an admin one.
+                    Set(
+                        varRoleMatch,
+                        First(
+                            Sort(
+                                Filter(colRoleMatches, IsMember),
+                                Rank,
+                                SortOrder.Descending
+                            )
+                        )
+                    );
+                    Set(varUserRole, Coalesce(varRoleMatch.RoleKey, nfFallbackRole));
+                    Set(varUserRoleRank, Coalesce(varRoleMatch.Rank, 0));
+                    Set(varUserRoleResolved, true);
+                    Set(varShowDocumentDetail, RoleSeesDocumentDetail(varUserRole));
+
+                    // Uncertain only when a MORE privileged group than the one we
+                    // settled on came back on a full page without matching. A
+                    // full page on a group the user already outranks changes
+                    // nothing, so it raises no alarm.
+                    Set(
+                        varRoleResolutionUncertain,
+                        CountRows(
+                            Filter(
+                                colRoleMatches,
+                                !IsMember,
+                                PageWasFull,
+                                Rank > varUserRoleRank
+                            )
+                        ) > 0
+                    );
+
+                    Set(varBootstrapDone, true);
+
+                    // Forward anyone who is not entitled to this screen.
+                    If(
+                        !RoleCanSeeScreen(varUserRole, "Dashboard"),
+                        Navigate(Review, ScreenTransition.None)
+                    )

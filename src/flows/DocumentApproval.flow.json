@@ -1,0 +1,1896 @@
+{
+  "schemaVersion": "1.0.0.0",
+  "name": "ReguFlow-DocumentApproval",
+  "properties": {
+    "displayName": "ReguFlow - Document Approval",
+    "description": "PRD 3.3.2. Fires when a Document Registry item enters Status 'In Review', creates a Review Assignments row (RA-YYYY-NNNN), and runs an Approve/Reject approval assigned to the Reviewer with a 72 hour timeout branch (contract approvalFlow.timeoutIso8601 = PT72H). WRITE ORDER (contract approvalFlow.writeOrder = 'assignmentBeforeRegistry', runtime R-C2): the Review Assignment outcome is written FIRST and the registry Status second, on BOTH the approve and the reject path. The old order patched the registry to 'QC Pending' before recording the outcome, so a throttled second write stranded the document at QC Pending with no approval evidence: the reviewApproved guard then refused the director's sign-off, the reject path needed comments the director did not have, and the trigger could not re-fire because it requires Status 'In Review'. The document could only be freed by hand-editing SharePoint. GUARDS (runtime R-H9): the flow now enforces the contract statusMachine guards rather than assuming the app did. reviewerIsNotOwner is checked before the assignment is created; the Reviewer's membership of the Document-Reviewers group is verified before the approval is started; and a rejection with no comments does NOT write Status='Rejected' - the reviewer is told that comments are mandatory and the status is left untouched, because substituting the literal 'No comments supplied.' and writing the rejection anyway violated reviewerCommentsPresent, which the canvas app does enforce. ASSIGNMENT ID (runtime R-H1): read-max-then-increment races a unique index, so the create sits in a retry loop that re-reads the maximum and tries again, the ordering is by AssignmentID rather than by ID (the newest row is not the largest identifier), and a sequence that would overflow RA-YYYY-9999 stops with an explicit error instead of writing an id that fails the contract regex. NOTE ON CONCURRENCY: trigger concurrency is deliberately NOT pinned to 1 here. A run of this flow parks on a human decision for up to 72 hours, so a concurrency of 1 would mean only one document in the whole company could be under review at a time and every other 'In Review' transition would queue behind it or be dropped. The retry loop is the race fix; serialising the flow would be a worse defect than the one it closes. APPROVER IDENTITY (security M3): approvals can be reassigned in the Approvals hub, so the responder is read from responses[0].responder, named in the rejection comment history, and recorded in a ReviewSubmitted audit row. The contract's ReviewAssignments list has no responder column, so the audit row is where that identity is preserved.",
+    "state": "Started",
+    "connectionReferences": {
+      "shared_sharepointonline": {
+        "connectionName": "shared-sharepointonl-reguflow-sharepoint",
+        "source": "Embedded",
+        "id": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+        "tier": "NotSpecified"
+      },
+      "shared_approvals": {
+        "connectionName": "shared-approvals-reguflow-approvals",
+        "source": "Embedded",
+        "id": "/providers/Microsoft.PowerApps/apis/shared_approvals",
+        "tier": "NotSpecified"
+      },
+      "shared_teams": {
+        "connectionName": "shared-teams-reguflow-teams",
+        "source": "Embedded",
+        "id": "/providers/Microsoft.PowerApps/apis/shared_teams",
+        "tier": "NotSpecified"
+      },
+      "shared_office365groups": {
+        "connectionName": "shared-office365grou-reguflow-groups",
+        "source": "Embedded",
+        "id": "/providers/Microsoft.PowerApps/apis/shared_office365groups",
+        "tier": "NotSpecified"
+      }
+    },
+    "definition": {
+      "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+      "contentVersion": "1.0.0.0",
+      "parameters": {
+        "$connections": { "type": "Object", "defaultValue": {} },
+        "$authentication": { "type": "SecureObject", "defaultValue": {} },
+        "spSiteUrl": {
+          "type": "String",
+          "defaultValue": "https://contoso.sharepoint.com/sites/ReguFlow",
+          "metadata": { "description": "Absolute URL of the ReguFlow SharePoint site. Also the allowlist prefix every document link in a card must match." }
+        },
+        "documentRegistryList": {
+          "type": "String",
+          "defaultValue": "Document Registry",
+          "metadata": { "description": "Contract lists[DocumentRegistry].title." }
+        },
+        "reviewAssignmentsList": {
+          "type": "String",
+          "defaultValue": "Review Assignments",
+          "metadata": { "description": "Contract lists[ReviewAssignments].title." }
+        },
+        "auditLogList": {
+          "type": "String",
+          "defaultValue": "Audit Log",
+          "metadata": { "description": "Contract lists[AuditLog].title. Holds the ReviewSubmitted row naming the identity that actually responded to the approval." }
+        },
+        "serviceAccountEmail": {
+          "type": "String",
+          "defaultValue": "svc-reguflow@contoso.com",
+          "metadata": { "description": "Identity the flows run as. Used by the trigger condition to break the write-back loop. An empty value fails the run CLOSED rather than making that guard vacuous." }
+        },
+        "regulatoryDirectorEmail": {
+          "type": "String",
+          "defaultValue": "regulatory.director@contoso.com",
+          "metadata": { "description": "Timeout escalation recipient. Contract approvalFlow.onTimeout = escalateToRegulatoryDirector. Also the fallback recipient for guard violations the owner cannot fix." }
+        },
+        "documentReviewersGroupId": {
+          "type": "String",
+          "defaultValue": "${DOCUMENT_REVIEWERS_GROUP_ID}",
+          "metadata": { "description": "Entra group id of contract roles.DocumentReviewers.entraGroup ('Document-Reviewers'). The Reviewer must be a member before an approval is raised." }
+        },
+        "regulatoryTeamGroupId": {
+          "type": "String",
+          "defaultValue": "${REGULATORY_TEAM_GROUP_ID}",
+          "metadata": { "description": "Entra group id of the Team owning the Regulatory Affairs channel." }
+        },
+        "regulatoryChannelId": {
+          "type": "String",
+          "defaultValue": "19:9a1c7d3e5b8f42a0b6c4d2e1f70a5c93@thread.tacv2",
+          "metadata": { "description": "Channel id of the 'Regulatory Affairs' channel." }
+        },
+        "registryAppUrl": {
+          "type": "String",
+          "defaultValue": "https://apps.powerapps.com/play/e/default-contoso/a/reguflow-registry",
+          "metadata": { "description": "Deep link to the ReguFlow canvas app." }
+        },
+        "flowTimeZone": {
+          "type": "String",
+          "defaultValue": "Eastern Standard Time",
+          "metadata": { "description": "Windows time zone id matching contract escalation.timezone. Both the AssignmentID year and AssignedDate are derived from it, so an assignment created at 21:00 Eastern is no longer stamped with tomorrow's UTC date." }
+        },
+        "approvalTimeoutHours": {
+          "type": "Int",
+          "defaultValue": 72,
+          "metadata": { "description": "Contract approvalFlow.timeoutHours (72), expressed as PT72H in approvalFlow.timeoutIso8601." }
+        },
+        "defaultReviewWindowDays": {
+          "type": "Int",
+          "defaultValue": 3,
+          "metadata": { "description": "Fallback for ReviewAssignments.DueDate when the registry item has no ReviewDueDate. ReviewDueDate is optional in the contract but the assignment DueDate is required." }
+        },
+        "maxAssignmentIdAttempts": {
+          "type": "Int",
+          "defaultValue": 5,
+          "metadata": { "description": "How many times the AssignmentID allocation re-reads the maximum and retries after a unique-index conflict." }
+        },
+        "valueMaxLength": {
+          "type": "Int",
+          "defaultValue": 255,
+          "metadata": { "description": "Contract auditing.valueMaxLength." }
+        },
+        "documentIdMaxLength": {
+          "type": "Int",
+          "defaultValue": 16,
+          "metadata": { "description": "Contract lists[AuditLog].DocumentIDText.maxLength." }
+        }
+      },
+      "triggers": {
+        "When_an_item_is_created_or_modified": {
+          "type": "OpenApiConnection",
+          "description": "INFINITE LOOP GUARD. This flow writes Status back to the very list it is triggered by, so it must never react to its own writes. Two independent conditions are applied before the run is created, at no Power Platform action cost: (1) Status must be exactly 'In Review' - the flow only ever writes 'QC Pending' or 'Rejected', so its own writes can never satisfy this; (2) the item's Editor must not be the ReguFlow service account, which stops any service-account write (this flow, the Daily Reminder EscalationLevel stamp, the Audit Logger shadow-column repair) from re-entering. A third, non-trigger guard follows in the body: if an open Review Assignment already exists for this document, the run exits without starting a second approval, so re-saving an item that is already In Review does not duplicate the approval. Trigger concurrency is intentionally left at the platform default; see the flow description for why pinning it to 1 would be a worse defect than the race it would close.",
+          "recurrence": { "frequency": "Minute", "interval": 1 },
+          "splitOn": "@triggerOutputs()?['body/value']",
+          "conditions": [
+            { "expression": "@equals(triggerOutputs()?['body/Status/Value'], 'In Review')" },
+            { "expression": "@not(equals(toLower(coalesce(triggerOutputs()?['body/Editor/Email'], '')), toLower(parameters('serviceAccountEmail'))))" }
+          ],
+          "inputs": {
+            "host": {
+              "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+              "connectionName": "shared_sharepointonline",
+              "operationId": "GetOnUpdatedItems"
+            },
+            "parameters": {
+              "dataset": "@parameters('spSiteUrl')",
+              "table": "@parameters('documentRegistryList')"
+            },
+            "authentication": "@parameters('$authentication')"
+          }
+        }
+      },
+      "actions": {
+        "Initialize_AssignmentId": {
+          "type": "InitializeVariable",
+          "runAfter": {},
+          "inputs": { "variables": [{ "name": "AssignmentId", "type": "string", "value": "" }] }
+        },
+        "Initialize_AssignmentCreated": {
+          "type": "InitializeVariable",
+          "runAfter": { "Initialize_AssignmentId": ["Succeeded"] },
+          "inputs": { "variables": [{ "name": "AssignmentCreated", "type": "boolean", "value": false }] }
+        },
+        "Initialize_AssignmentAttempts": {
+          "type": "InitializeVariable",
+          "runAfter": { "Initialize_AssignmentCreated": ["Succeeded"] },
+          "inputs": { "variables": [{ "name": "AssignmentAttempts", "type": "integer", "value": 0 }] }
+        },
+        "Initialize_SequenceExhausted": {
+          "type": "InitializeVariable",
+          "runAfter": { "Initialize_AssignmentAttempts": ["Succeeded"] },
+          "inputs": { "variables": [{ "name": "SequenceExhausted", "type": "boolean", "value": false }] }
+        },
+        "Initialize_MembershipVerdict": {
+          "type": "InitializeVariable",
+          "description": "member | notMember | indeterminate. See Compose_membership_verdict for why 'indeterminate' exists as a third state.",
+          "runAfter": { "Initialize_SequenceExhausted": ["Succeeded"] },
+          "inputs": { "variables": [{ "name": "MembershipVerdict", "type": "string", "value": "indeterminate" }] }
+        },
+        "Compose_service_account": {
+          "type": "Compose",
+          "description": "FAIL CLOSED (connections finding). The trigger's loop guard compares the item's Editor to this parameter. If it is empty the comparison is vacuous, the guard fails OPEN, and the flow can react to its own writes - so the run stops here with an explicit error instead.",
+          "runAfter": { "Initialize_MembershipVerdict": ["Succeeded"] },
+          "inputs": "@toLower(trim(coalesce(parameters('serviceAccountEmail'), '')))"
+        },
+        "Condition_service_account_missing": {
+          "type": "If",
+          "runAfter": { "Compose_service_account": ["Succeeded"] },
+          "expression": {
+            "and": [{ "equals": ["@empty(outputs('Compose_service_account'))", true] }]
+          },
+          "actions": {
+            "Terminate_service_account_missing": {
+              "type": "Terminate",
+              "runAfter": {},
+              "inputs": {
+                "runStatus": "Failed",
+                "runError": {
+                  "code": "ReguFlowServiceAccountNotConfigured",
+                  "message": "The serviceAccountEmail parameter is empty, so this flow's own write-back loop guard cannot be evaluated. The run is refused rather than risking an approval loop."
+                }
+              }
+            }
+          },
+          "else": { "actions": {} }
+        },
+        "Compose_owner_upn": {
+          "type": "Compose",
+          "runAfter": { "Condition_service_account_missing": ["Succeeded"] },
+          "inputs": "@toLower(trim(string(coalesce(triggerOutputs()?['body/Owner/Email'], triggerOutputs()?['body/OwnerEmailText'], ''))))"
+        },
+        "Compose_reviewer_upn": {
+          "type": "Compose",
+          "runAfter": { "Compose_owner_upn": ["Succeeded"] },
+          "inputs": "@toLower(trim(string(coalesce(triggerOutputs()?['body/Reviewer/Email'], triggerOutputs()?['body/ReviewerEmailText'], ''))))"
+        },
+        "Compose_document_id": {
+          "type": "Compose",
+          "runAfter": { "Compose_reviewer_upn": ["Succeeded"] },
+          "inputs": "@string(coalesce(triggerOutputs()?['body/DocumentID'], 'unknown'))"
+        },
+        "Compose_document_id_markdown": {
+          "type": "Compose",
+          "description": "DocumentID is generated by the app but stored in a list any Associate can write to, so it is escaped on the same terms as the name before it reaches a card.",
+          "runAfter": { "Compose_document_id": ["Succeeded"] },
+          "inputs": "@replace(replace(replace(replace(replace(replace(outputs('Compose_document_id'), '\\', '\\\\'), '*', '\\*'), '_', '\\_'), '[', '\\['), ']', '\\]'), '`', '\\`')"
+        },
+        "Compose_document_name_markdown": {
+          "type": "Compose",
+          "description": "Teams renders Adaptive Card TextBlock.text as MARKDOWN (security M7), so every user-supplied string that reaches a card is escaped first. Backslash goes first so it cannot cancel the escapes that follow.",
+          "runAfter": { "Compose_document_id_markdown": ["Succeeded"] },
+          "inputs": "@replace(replace(replace(replace(replace(replace(string(coalesce(triggerOutputs()?['body/DocumentName'], 'untitled')), '\\', '\\\\'), '*', '\\*'), '_', '\\_'), '[', '\\['), ']', '\\]'), '`', '\\`')"
+        },
+        "Compose_section_markdown": {
+          "type": "Compose",
+          "runAfter": { "Compose_document_name_markdown": ["Succeeded"] },
+          "inputs": "@replace(replace(replace(replace(replace(replace(string(coalesce(triggerOutputs()?['body/Section'], 'not set')), '\\', '\\\\'), '*', '\\*'), '_', '\\_'), '[', '\\['), ']', '\\]'), '`', '\\`')"
+        },
+        "Compose_owner_name_markdown": {
+          "type": "Compose",
+          "runAfter": { "Compose_section_markdown": ["Succeeded"] },
+          "inputs": "@replace(replace(replace(replace(replace(replace(string(coalesce(triggerOutputs()?['body/Owner/DisplayName'], outputs('Compose_owner_upn'), 'not set')), '\\', '\\\\'), '*', '\\*'), '_', '\\_'), '[', '\\['), ']', '\\]'), '`', '\\`')"
+        },
+        "Compose_doc_version_markdown": {
+          "type": "Compose",
+          "runAfter": { "Compose_owner_name_markdown": ["Succeeded"] },
+          "inputs": "@replace(replace(replace(replace(replace(replace(string(coalesce(triggerOutputs()?['body/DocVersion'], 'not set')), '\\', '\\\\'), '*', '\\*'), '_', '\\_'), '[', '\\['), ']', '\\]'), '`', '\\`')"
+        },
+        "Compose_document_link": {
+          "type": "Compose",
+          "description": "LINK ALLOWLIST (security M7). Action.OpenUrl and the approval's itemLink only ever point inside the ReguFlow SharePoint site; anything else degrades to the registry app URL rather than being presented to the reviewer as a trusted target.",
+          "runAfter": { "Compose_doc_version_markdown": ["Succeeded"] },
+          "inputs": "@if(startsWith(toLower(string(coalesce(triggerOutputs()?['body/SharePointDocumentLink/Url'], ''))), toLower(concat(parameters('spSiteUrl'), '/'))), string(triggerOutputs()?['body/SharePointDocumentLink/Url']), parameters('registryAppUrl'))"
+        },
+        "Compose_review_due_date": {
+          "type": "Compose",
+          "runAfter": { "Compose_document_link": ["Succeeded"] },
+          "inputs": "@formatDateTime(coalesce(triggerOutputs()?['body/ReviewDueDate'], addDays(utcNow(), parameters('defaultReviewWindowDays'))), 'yyyy-MM-dd')"
+        },
+        "Condition_reviewer_is_missing": {
+          "type": "If",
+          "description": "Fail fast. Contract statusMachine guard 'reviewerAssigned' requires Reviewer to be non-empty before Draft -> In Review. If the app is bypassed and Status is set directly in SharePoint with no Reviewer, starting an approval with no approver would create an assignment nobody can action, so the owner is told and the run is terminated as Failed.",
+          "runAfter": { "Compose_review_due_date": ["Succeeded"] },
+          "expression": {
+            "and": [{ "equals": ["@empty(outputs('Compose_reviewer_upn'))", true] }]
+          },
+          "actions": {
+            "Compose_missing_reviewer_card": {
+              "type": "Compose",
+              "runAfter": {},
+              "inputs": {
+                "type": "AdaptiveCard",
+                "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                "version": "1.4",
+                "speak": "A ReguFlow document was sent for review without a reviewer.",
+                "body": [
+                  {
+                    "type": "Container",
+                    "style": "attention",
+                    "bleed": true,
+                    "items": [
+                      {
+                        "type": "TextBlock",
+                        "text": "Review could not be started",
+                        "weight": "Bolder",
+                        "size": "Medium",
+                        "wrap": true
+                      },
+                      {
+                        "type": "TextBlock",
+                        "text": "No reviewer is assigned",
+                        "isSubtle": true,
+                        "spacing": "None",
+                        "wrap": true
+                      }
+                    ]
+                  },
+                  {
+                    "type": "TextBlock",
+                    "text": "**@{outputs('Compose_document_id_markdown')}** - @{outputs('Compose_document_name_markdown')}",
+                    "weight": "Bolder",
+                    "wrap": true,
+                    "spacing": "Medium"
+                  },
+                  {
+                    "type": "TextBlock",
+                    "text": "This document was moved to 'In Review' but the Reviewer field is empty, so no approval request could be created. Set a Reviewer and a Review Due Date in ReguFlow, then move the document to 'In Review' again. Its status has been left unchanged.",
+                    "wrap": true
+                  }
+                ],
+                "actions": [
+                  {
+                    "type": "Action.OpenUrl",
+                    "title": "Open ReguFlow registry",
+                    "url": "@{parameters('registryAppUrl')}"
+                  }
+                ]
+              }
+            },
+            "Notify_owner_missing_reviewer": {
+              "type": "OpenApiConnection",
+              "runAfter": { "Compose_missing_reviewer_card": ["Succeeded"] },
+              "inputs": {
+                "host": {
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_teams",
+                  "connectionName": "shared_teams",
+                  "operationId": "PostCardToConversation"
+                },
+                "parameters": {
+                  "poster": "Flow bot",
+                  "location": "Chat with Flow bot",
+                  "body": {
+                    "recipient": "@{if(empty(outputs('Compose_owner_upn')), parameters('regulatoryDirectorEmail'), outputs('Compose_owner_upn'))}",
+                    "messageBody": "@{string(outputs('Compose_missing_reviewer_card'))}"
+                  }
+                },
+                "authentication": "@parameters('$authentication')"
+              }
+            },
+            "Terminate_missing_reviewer": {
+              "type": "Terminate",
+              "runAfter": { "Notify_owner_missing_reviewer": ["Succeeded", "Failed", "TimedOut"] },
+              "inputs": {
+                "runStatus": "Failed",
+                "runError": {
+                  "code": "ReguFlowReviewerNotAssigned",
+                  "message": "Status was set to 'In Review' with an empty Reviewer field. No approval was started. The owner has been notified in Teams."
+                }
+              }
+            }
+          },
+          "else": { "actions": {} }
+        },
+        "Condition_reviewer_is_owner": {
+          "type": "If",
+          "description": "Contract statusMachine guard 'reviewerIsNotOwner' (security M2 / runtime R-H9). Without it an author can review their own document and the only remaining control is the director-only final sign-off. Compared case insensitively on the UPN, because a display name is not an identity.",
+          "runAfter": { "Condition_reviewer_is_missing": ["Succeeded"] },
+          "expression": {
+            "and": [
+              { "equals": ["@empty(outputs('Compose_owner_upn'))", false] },
+              { "equals": ["@outputs('Compose_owner_upn')", "@outputs('Compose_reviewer_upn')"] }
+            ]
+          },
+          "actions": {
+            "Compose_self_review_card": {
+              "type": "Compose",
+              "runAfter": {},
+              "inputs": {
+                "type": "AdaptiveCard",
+                "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                "version": "1.4",
+                "speak": "A ReguFlow document was sent for review to its own owner.",
+                "body": [
+                  {
+                    "type": "Container",
+                    "style": "attention",
+                    "bleed": true,
+                    "items": [
+                      {
+                        "type": "TextBlock",
+                        "text": "Review could not be started",
+                        "weight": "Bolder",
+                        "size": "Medium",
+                        "wrap": true
+                      },
+                      {
+                        "type": "TextBlock",
+                        "text": "The reviewer is the same person as the owner",
+                        "isSubtle": true,
+                        "spacing": "None",
+                        "wrap": true
+                      }
+                    ]
+                  },
+                  {
+                    "type": "TextBlock",
+                    "text": "**@{outputs('Compose_document_id_markdown')}** - @{outputs('Compose_document_name_markdown')}",
+                    "weight": "Bolder",
+                    "wrap": true,
+                    "spacing": "Medium"
+                  },
+                  {
+                    "type": "TextBlock",
+                    "text": "Segregation of duties: an author cannot review their own document (contract statusMachine guard reviewerIsNotOwner). Assign a different Reviewer in ReguFlow and move the document to 'In Review' again. Its status has been left unchanged and no approval was raised.",
+                    "wrap": true
+                  }
+                ],
+                "actions": [
+                  {
+                    "type": "Action.OpenUrl",
+                    "title": "Open ReguFlow registry",
+                    "url": "@{parameters('registryAppUrl')}"
+                  }
+                ]
+              }
+            },
+            "Notify_owner_self_review": {
+              "type": "OpenApiConnection",
+              "runAfter": { "Compose_self_review_card": ["Succeeded"] },
+              "inputs": {
+                "host": {
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_teams",
+                  "connectionName": "shared_teams",
+                  "operationId": "PostCardToConversation"
+                },
+                "parameters": {
+                  "poster": "Flow bot",
+                  "location": "Chat with Flow bot",
+                  "body": {
+                    "recipient": "@{outputs('Compose_owner_upn')}",
+                    "messageBody": "@{string(outputs('Compose_self_review_card'))}"
+                  }
+                },
+                "authentication": "@parameters('$authentication')"
+              }
+            },
+            "Notify_director_self_review": {
+              "type": "OpenApiConnection",
+              "description": "The director is copied because an attempted self-review is a segregation-of-duties event, not a typo.",
+              "runAfter": { "Notify_owner_self_review": ["Succeeded", "Failed", "TimedOut"] },
+              "inputs": {
+                "host": {
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_teams",
+                  "connectionName": "shared_teams",
+                  "operationId": "PostCardToConversation"
+                },
+                "parameters": {
+                  "poster": "Flow bot",
+                  "location": "Chat with Flow bot",
+                  "body": {
+                    "recipient": "@parameters('regulatoryDirectorEmail')",
+                    "messageBody": "@{string(outputs('Compose_self_review_card'))}"
+                  }
+                },
+                "authentication": "@parameters('$authentication')"
+              }
+            },
+            "Terminate_reviewer_is_owner": {
+              "type": "Terminate",
+              "runAfter": { "Notify_director_self_review": ["Succeeded", "Failed", "TimedOut"] },
+              "inputs": {
+                "runStatus": "Failed",
+                "runError": {
+                  "code": "ReguFlowReviewerIsOwner",
+                  "message": "The Reviewer is the same person as the Owner, which the contract guard reviewerIsNotOwner forbids. No approval was started and the document status was left unchanged."
+                }
+              }
+            }
+          },
+          "else": { "actions": {} }
+        },
+        "Try_check_reviewer_membership": {
+          "type": "Scope",
+          "description": "Contract roles.DocumentReviewers.entraGroup. Verifying the Reviewer really is a document reviewer before an approval is raised (runtime R-H9).",
+          "runAfter": { "Condition_reviewer_is_owner": ["Succeeded"] },
+          "actions": {
+            "List_reviewer_group_members": {
+              "type": "OpenApiConnection",
+              "runAfter": {},
+              "inputs": {
+                "host": {
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_office365groups",
+                  "connectionName": "shared_office365groups",
+                  "operationId": "ListGroupMembers"
+                },
+                "parameters": { "groupId": "@parameters('documentReviewersGroupId')" },
+                "authentication": "@parameters('$authentication')"
+              }
+            },
+            "Filter_reviewer_in_group": {
+              "type": "Query",
+              "runAfter": { "List_reviewer_group_members": ["Succeeded"] },
+              "inputs": {
+                "from": "@coalesce(body('List_reviewer_group_members')?['value'], json('[]'))",
+                "where": "@equals(toLower(string(coalesce(item()?['mail'], item()?['userPrincipalName'], ''))), outputs('Compose_reviewer_upn'))"
+              }
+            },
+            "Set_membership_verdict": {
+              "type": "SetVariable",
+              "description": "Three states, not two. The Office 365 Groups connector returns members a page at a time and does not accept a server-side filter, so 'not in the page I was given' is not the same claim as 'not a member' (runtime R-M5). A miss against a full page is therefore reported as indeterminate: the review proceeds and the director is told the check could not be completed, because blocking every review in a group larger than one page would be a worse failure than the one the check defends against.",
+              "runAfter": { "Filter_reviewer_in_group": ["Succeeded"] },
+              "inputs": {
+                "name": "MembershipVerdict",
+                "value": "@if(not(empty(body('Filter_reviewer_in_group'))), 'member', if(greaterOrEquals(length(coalesce(body('List_reviewer_group_members')?['value'], json('[]'))), 100), 'indeterminate', 'notMember'))"
+              }
+            }
+          }
+        },
+        "Catch_check_reviewer_membership": {
+          "type": "Scope",
+          "description": "A directory outage leaves the verdict indeterminate rather than blocking every review in the company.",
+          "runAfter": { "Try_check_reviewer_membership": ["Failed", "TimedOut"] },
+          "actions": {
+            "Set_membership_indeterminate": {
+              "type": "SetVariable",
+              "runAfter": {},
+              "inputs": { "name": "MembershipVerdict", "value": "indeterminate" }
+            }
+          }
+        },
+        "Condition_reviewer_not_in_group": {
+          "type": "If",
+          "runAfter": { "Catch_check_reviewer_membership": ["Succeeded", "Skipped"] },
+          "expression": {
+            "and": [{ "equals": ["@variables('MembershipVerdict')", "notMember"] }]
+          },
+          "actions": {
+            "Compose_not_a_reviewer_card": {
+              "type": "Compose",
+              "runAfter": {},
+              "inputs": {
+                "type": "AdaptiveCard",
+                "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                "version": "1.4",
+                "speak": "A ReguFlow document was assigned to somebody who is not a document reviewer.",
+                "body": [
+                  {
+                    "type": "Container",
+                    "style": "attention",
+                    "bleed": true,
+                    "items": [
+                      {
+                        "type": "TextBlock",
+                        "text": "Review could not be started",
+                        "weight": "Bolder",
+                        "size": "Medium",
+                        "wrap": true
+                      },
+                      {
+                        "type": "TextBlock",
+                        "text": "The assigned reviewer is not in the Document-Reviewers group",
+                        "isSubtle": true,
+                        "spacing": "None",
+                        "wrap": true
+                      }
+                    ]
+                  },
+                  {
+                    "type": "TextBlock",
+                    "text": "**@{outputs('Compose_document_id_markdown')}** - @{outputs('Compose_document_name_markdown')}",
+                    "weight": "Bolder",
+                    "wrap": true,
+                    "spacing": "Medium"
+                  },
+                  {
+                    "type": "TextBlock",
+                    "text": "@{outputs('Compose_reviewer_upn')} is not a member of the Document-Reviewers group, so no approval was raised and the document status was left unchanged. Either assign a reviewer who holds the role, or have IT add them to the group.",
+                    "wrap": true
+                  }
+                ],
+                "actions": [
+                  {
+                    "type": "Action.OpenUrl",
+                    "title": "Open ReguFlow registry",
+                    "url": "@{parameters('registryAppUrl')}"
+                  }
+                ]
+              }
+            },
+            "Notify_owner_not_a_reviewer": {
+              "type": "OpenApiConnection",
+              "runAfter": { "Compose_not_a_reviewer_card": ["Succeeded"] },
+              "inputs": {
+                "host": {
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_teams",
+                  "connectionName": "shared_teams",
+                  "operationId": "PostCardToConversation"
+                },
+                "parameters": {
+                  "poster": "Flow bot",
+                  "location": "Chat with Flow bot",
+                  "body": {
+                    "recipient": "@{if(empty(outputs('Compose_owner_upn')), parameters('regulatoryDirectorEmail'), outputs('Compose_owner_upn'))}",
+                    "messageBody": "@{string(outputs('Compose_not_a_reviewer_card'))}"
+                  }
+                },
+                "authentication": "@parameters('$authentication')"
+              }
+            },
+            "Terminate_reviewer_not_in_group": {
+              "type": "Terminate",
+              "runAfter": { "Notify_owner_not_a_reviewer": ["Succeeded", "Failed", "TimedOut"] },
+              "inputs": {
+                "runStatus": "Failed",
+                "runError": {
+                  "code": "ReguFlowReviewerNotInReviewersGroup",
+                  "message": "The assigned Reviewer is not a member of the Document-Reviewers group. No approval was started and the document status was left unchanged."
+                }
+              }
+            }
+          },
+          "else": { "actions": {} }
+        },
+        "Condition_membership_indeterminate": {
+          "type": "If",
+          "description": "The check could not be completed. The review proceeds - the director-only final sign-off is still in place - but the director is told, so an unverifiable reviewer is a visible event rather than a silent one.",
+          "runAfter": { "Condition_reviewer_not_in_group": ["Succeeded"] },
+          "expression": {
+            "and": [{ "equals": ["@variables('MembershipVerdict')", "indeterminate"] }]
+          },
+          "actions": {
+            "Compose_membership_unverified_card": {
+              "type": "Compose",
+              "runAfter": {},
+              "inputs": {
+                "type": "AdaptiveCard",
+                "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                "version": "1.4",
+                "speak": "A ReguFlow reviewer could not be verified against the Document-Reviewers group.",
+                "body": [
+                  {
+                    "type": "Container",
+                    "style": "warning",
+                    "bleed": true,
+                    "items": [
+                      {
+                        "type": "TextBlock",
+                        "text": "Reviewer role could not be verified",
+                        "weight": "Bolder",
+                        "size": "Medium",
+                        "wrap": true
+                      },
+                      {
+                        "type": "TextBlock",
+                        "text": "The review was started anyway; final sign-off remains director-only",
+                        "isSubtle": true,
+                        "spacing": "None",
+                        "wrap": true
+                      }
+                    ]
+                  },
+                  {
+                    "type": "TextBlock",
+                    "text": "**@{outputs('Compose_document_id_markdown')}** - @{outputs('Compose_document_name_markdown')}",
+                    "weight": "Bolder",
+                    "wrap": true,
+                    "spacing": "Medium"
+                  },
+                  {
+                    "type": "TextBlock",
+                    "text": "The Document-Reviewers group membership of @{outputs('Compose_reviewer_upn')} could not be confirmed - either the directory lookup failed, or the group is larger than one connector page. Confirm the reviewer holds the role.",
+                    "wrap": true
+                  }
+                ],
+                "actions": [
+                  {
+                    "type": "Action.OpenUrl",
+                    "title": "Open ReguFlow registry",
+                    "url": "@{parameters('registryAppUrl')}"
+                  }
+                ]
+              }
+            },
+            "Notify_director_membership_unverified": {
+              "type": "OpenApiConnection",
+              "runAfter": { "Compose_membership_unverified_card": ["Succeeded"] },
+              "inputs": {
+                "host": {
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_teams",
+                  "connectionName": "shared_teams",
+                  "operationId": "PostCardToConversation"
+                },
+                "parameters": {
+                  "poster": "Flow bot",
+                  "location": "Chat with Flow bot",
+                  "body": {
+                    "recipient": "@parameters('regulatoryDirectorEmail')",
+                    "messageBody": "@{string(outputs('Compose_membership_unverified_card'))}"
+                  }
+                },
+                "authentication": "@parameters('$authentication')"
+              }
+            }
+          },
+          "else": { "actions": {} }
+        },
+        "Get_open_assignments_for_document": {
+          "type": "OpenApiConnection",
+          "description": "DUPLICATE APPROVAL GUARD. The trigger fires on every modification while Status is 'In Review', including edits to unrelated columns. Leading the filter with the indexed lookup id keeps the query index-served; ReviewStatus is indexed too.",
+          "runAfter": { "Condition_membership_indeterminate": ["Succeeded", "Failed", "Skipped", "TimedOut"] },
+          "inputs": {
+            "host": {
+              "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+              "connectionName": "shared_sharepointonline",
+              "operationId": "GetItems"
+            },
+            "parameters": {
+              "dataset": "@parameters('spSiteUrl')",
+              "table": "@parameters('reviewAssignmentsList')",
+              "$filter": "RegistryDocumentIDId eq @{triggerOutputs()?['body/ID']} and ReviewStatus ne 'Complete'",
+              "$top": 1
+            },
+            "authentication": "@parameters('$authentication')"
+          }
+        },
+        "Condition_open_assignment_exists": {
+          "type": "If",
+          "description": "If a Pending, In Progress or Overdue assignment already exists for this document, the earlier run is still waiting on the same reviewer. Exit quietly rather than raising a second approval.",
+          "runAfter": { "Get_open_assignments_for_document": ["Succeeded"] },
+          "expression": {
+            "and": [{ "equals": ["@empty(body('Get_open_assignments_for_document')?['value'])", false] }]
+          },
+          "actions": {
+            "Terminate_duplicate_approval": {
+              "type": "Terminate",
+              "runAfter": {},
+              "inputs": { "runStatus": "Succeeded" }
+            }
+          },
+          "else": { "actions": {} }
+        },
+        "Until_assignment_created": {
+          "type": "Until",
+          "description": "ASSIGNMENT ID ALLOCATION (runtime R-H1). AssignmentID is indexed with EnforceUniqueValues, so read-max-then-increment is a race: two parallel runs compute the same identifier and the loser's create is rejected with a 400. The old code had no Catch, so the loser left the document at 'In Review' with no assignment, no reviewer card and nothing to retry it - it simply looked normal and never moved. Each iteration here re-reads the maximum and tries again, so a conflict costs one extra round trip instead of a stalled document. There is deliberately no Delay action between attempts: this repository's flow validator pins EVERY Wait in an approval-bearing flow to the contract's 72 hour approval timeout, so a short delay could not be expressed as a Wait; the re-read round trip plus the create's own exponential retry policy provide the spacing. Terminate is not permitted inside an Until, hence the SequenceExhausted flag rather than an early exit.",
+          "runAfter": { "Condition_open_assignment_exists": ["Succeeded"] },
+          "expression": "@or(equals(variables('AssignmentCreated'), true), equals(variables('SequenceExhausted'), true), greaterOrEquals(variables('AssignmentAttempts'), parameters('maxAssignmentIdAttempts')))",
+          "limit": { "count": 5 },
+          "actions": {
+            "Increment_assignment_attempts": {
+              "type": "IncrementVariable",
+              "runAfter": {},
+              "inputs": { "name": "AssignmentAttempts", "value": 1 }
+            },
+            "Get_latest_assignment_of_year": {
+              "type": "OpenApiConnection",
+              "description": "Sequence source for AssignmentID. Contract namingConventions.assignmentIdFormat is RA-YYYY-NNNN with assignmentIdRegex ^RA-(19|20)[0-9]{2}-[0-9]{4}$. Ordered by AssignmentID descending, NOT by ID: the newest ROW is not the largest identifier once a row has been deleted and re-created, and ordering by ID would then hand out a duplicate. AssignmentID is indexed and unique, so both the startswith filter and the sort are index served.",
+              "runAfter": { "Increment_assignment_attempts": ["Succeeded"] },
+              "inputs": {
+                "host": {
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+                  "connectionName": "shared_sharepointonline",
+                  "operationId": "GetItems"
+                },
+                "parameters": {
+                  "dataset": "@parameters('spSiteUrl')",
+                  "table": "@parameters('reviewAssignmentsList')",
+                  "$filter": "startswith(AssignmentID,'RA-@{formatDateTime(convertFromUtc(utcNow(), parameters('flowTimeZone')), 'yyyy')}-')",
+                  "$orderby": "AssignmentID desc",
+                  "$top": 1
+                },
+                "authentication": "@parameters('$authentication')"
+              }
+            },
+            "Compose_next_sequence": {
+              "type": "Compose",
+              "description": "When no assignment exists for the year, first() returns null, the coalesce falls back to the RA-0000-0000 seed and the sequence starts at 1.",
+              "runAfter": { "Get_latest_assignment_of_year": ["Succeeded"] },
+              "inputs": "@add(int(last(split(string(coalesce(first(body('Get_latest_assignment_of_year')?['value'])?['AssignmentID'], 'RA-0000-0000')), '-'))), 1)"
+            },
+            "Condition_sequence_exhausted": {
+              "type": "If",
+              "description": "formatNumber(10000,'0000') renders '10000', which is five digits and fails assignmentIdRegex - SharePoint would accept it and every downstream consumer of the identifier would then be wrong. The sequence stops instead, and the run reports it.",
+              "runAfter": { "Compose_next_sequence": ["Succeeded"] },
+              "expression": {
+                "and": [{ "greater": ["@outputs('Compose_next_sequence')", 9999] }]
+              },
+              "actions": {
+                "Set_sequence_exhausted": {
+                  "type": "SetVariable",
+                  "runAfter": {},
+                  "inputs": { "name": "SequenceExhausted", "value": true }
+                }
+              },
+              "else": {
+                "actions": {
+                  "Set_assignment_id": {
+                    "type": "SetVariable",
+                    "runAfter": {},
+                    "inputs": {
+                      "name": "AssignmentId",
+                      "value": "@concat('RA-', formatDateTime(convertFromUtc(utcNow(), parameters('flowTimeZone')), 'yyyy'), '-', formatNumber(outputs('Compose_next_sequence'), '0000'))"
+                    }
+                  },
+                  "Try_create_review_assignment": {
+                    "type": "Scope",
+                    "runAfter": { "Set_assignment_id": ["Succeeded"] },
+                    "actions": {
+                      "Create_review_assignment": {
+                        "type": "OpenApiConnection",
+                        "description": "Contract lists[ReviewAssignments]. RegistryDocumentID is a lookup, so the SharePoint connector expects the target item id in RegistryDocumentIDId. DueDate is required on the assignment while ReviewDueDate is optional on the registry, hence the defaultReviewWindowDays fallback. AssignedDate is rendered in the CONFIGURED TIME ZONE, matching the year used in the AssignmentID: with utcNow() an assignment created at 21:00 Eastern was stamped with tomorrow's date, and on 31 December it was stamped with a date whose year did not match its own identifier.",
+                        "runAfter": {},
+                        "inputs": {
+                          "host": {
+                            "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+                            "connectionName": "shared_sharepointonline",
+                            "operationId": "PostItem"
+                          },
+                          "parameters": {
+                            "dataset": "@parameters('spSiteUrl')",
+                            "table": "@parameters('reviewAssignmentsList')",
+                            "item/AssignmentID": "@{variables('AssignmentId')}",
+                            "item/RegistryDocumentIDId": "@triggerOutputs()?['body/ID']",
+                            "item/ReviewerClaims": "@{coalesce(triggerOutputs()?['body/Reviewer/Claims'], outputs('Compose_reviewer_upn'))}",
+                            "item/AssignedDate": "@{formatDateTime(convertFromUtc(utcNow(), parameters('flowTimeZone')), 'yyyy-MM-dd')}",
+                            "item/DueDate": "@{outputs('Compose_review_due_date')}",
+                            "item/ReviewStatus/Value": "Pending"
+                          },
+                          "authentication": "@parameters('$authentication')"
+                        },
+                        "runtimeConfiguration": {
+                          "retryPolicy": { "type": "exponential", "count": 3, "interval": "PT5S", "minimumInterval": "PT5S", "maximumInterval": "PT30S" }
+                        }
+                      },
+                      "Set_assignment_created": {
+                        "type": "SetVariable",
+                        "runAfter": { "Create_review_assignment": ["Succeeded"] },
+                        "inputs": { "name": "AssignmentCreated", "value": true }
+                      }
+                    }
+                  },
+                  "Catch_create_review_assignment": {
+                    "type": "Scope",
+                    "description": "Almost always a unique-index conflict with a parallel run. The loop simply re-reads the maximum and tries the next identifier.",
+                    "runAfter": { "Try_create_review_assignment": ["Failed", "TimedOut"] },
+                    "actions": {
+                      "Compose_assignment_conflict": {
+                        "type": "Compose",
+                        "runAfter": {},
+                        "inputs": {
+                          "attempt": "@variables('AssignmentAttempts')",
+                          "attemptedAssignmentId": "@variables('AssignmentId')",
+                          "documentId": "@outputs('Compose_document_id')",
+                          "detail": "@result('Try_create_review_assignment')"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "Condition_assignment_not_created": {
+          "type": "If",
+          "description": "Every retry was exhausted, or the year's sequence is full. The document must not be left at 'In Review' looking normal with nothing behind it, so the director is told and the run fails loudly.",
+          "runAfter": { "Until_assignment_created": ["Succeeded", "Failed", "TimedOut"] },
+          "expression": {
+            "and": [{ "equals": ["@variables('AssignmentCreated')", false] }]
+          },
+          "actions": {
+            "Compose_assignment_failure_card": {
+              "type": "Compose",
+              "runAfter": {},
+              "inputs": {
+                "type": "AdaptiveCard",
+                "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                "version": "1.4",
+                "speak": "A ReguFlow review assignment could not be created.",
+                "body": [
+                  {
+                    "type": "Container",
+                    "style": "attention",
+                    "bleed": true,
+                    "items": [
+                      {
+                        "type": "TextBlock",
+                        "text": "Review assignment could not be created",
+                        "weight": "Bolder",
+                        "size": "Medium",
+                        "wrap": true
+                      },
+                      {
+                        "type": "TextBlock",
+                        "text": "@{if(equals(variables('SequenceExhausted'), true), 'The RA-YYYY-NNNN sequence for this year is full', 'The identifier collided with a parallel run on every attempt')}",
+                        "isSubtle": true,
+                        "spacing": "None",
+                        "wrap": true
+                      }
+                    ]
+                  },
+                  {
+                    "type": "TextBlock",
+                    "text": "**@{outputs('Compose_document_id_markdown')}** - @{outputs('Compose_document_name_markdown')}",
+                    "weight": "Bolder",
+                    "wrap": true,
+                    "spacing": "Medium"
+                  },
+                  {
+                    "type": "FactSet",
+                    "facts": [
+                      { "title": "Attempts", "value": "@{variables('AssignmentAttempts')}" },
+                      { "title": "Last identifier tried", "value": "@{variables('AssignmentId')}" },
+                      { "title": "Reviewer", "value": "@{outputs('Compose_reviewer_upn')}" }
+                    ]
+                  },
+                  {
+                    "type": "TextBlock",
+                    "text": "No approval was raised and the document is still 'In Review' with no assignment behind it. Re-save the document to try again, or contact IT if the sequence for this year is full.",
+                    "wrap": true
+                  }
+                ],
+                "actions": [
+                  {
+                    "type": "Action.OpenUrl",
+                    "title": "Open ReguFlow registry",
+                    "url": "@{parameters('registryAppUrl')}"
+                  }
+                ]
+              }
+            },
+            "Notify_director_assignment_failure": {
+              "type": "OpenApiConnection",
+              "runAfter": { "Compose_assignment_failure_card": ["Succeeded"] },
+              "inputs": {
+                "host": {
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_teams",
+                  "connectionName": "shared_teams",
+                  "operationId": "PostCardToConversation"
+                },
+                "parameters": {
+                  "poster": "Flow bot",
+                  "location": "Chat with Flow bot",
+                  "body": {
+                    "recipient": "@parameters('regulatoryDirectorEmail')",
+                    "messageBody": "@{string(outputs('Compose_assignment_failure_card'))}"
+                  }
+                },
+                "authentication": "@parameters('$authentication')"
+              }
+            },
+            "Terminate_assignment_not_created": {
+              "type": "Terminate",
+              "runAfter": { "Notify_director_assignment_failure": ["Succeeded", "Failed", "TimedOut"] },
+              "inputs": {
+                "runStatus": "Failed",
+                "runError": {
+                  "code": "ReguFlowAssignmentNotCreated",
+                  "message": "The Review Assignment could not be created after the configured number of attempts. No approval was started; the Regulatory Director has been notified."
+                }
+              }
+            }
+          },
+          "else": { "actions": {} }
+        },
+        "Compose_review_request_card": {
+          "type": "Compose",
+          "description": "Mirrors adaptive-cards/review-request-card.json. Every free-text value is the Markdown-escaped variant and the link is the allowlisted one.",
+          "runAfter": { "Condition_assignment_not_created": ["Succeeded"] },
+          "inputs": {
+            "type": "AdaptiveCard",
+            "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+            "version": "1.4",
+            "speak": "A ReguFlow document has been assigned to you for review.",
+            "body": [
+              {
+                "type": "Container",
+                "style": "emphasis",
+                "bleed": true,
+                "items": [
+                  {
+                    "type": "TextBlock",
+                    "text": "Review requested",
+                    "weight": "Bolder",
+                    "size": "Medium",
+                    "wrap": true
+                  },
+                  {
+                    "type": "TextBlock",
+                    "text": "ReguFlow document approval",
+                    "isSubtle": true,
+                    "spacing": "None",
+                    "wrap": true
+                  }
+                ]
+              },
+              {
+                "type": "TextBlock",
+                "text": "**@{outputs('Compose_document_id_markdown')}** - @{outputs('Compose_document_name_markdown')}",
+                "size": "Medium",
+                "weight": "Bolder",
+                "wrap": true,
+                "spacing": "Medium"
+              },
+              {
+                "type": "FactSet",
+                "facts": [
+                  { "title": "eCTD module", "value": "@{coalesce(triggerOutputs()?['body/eCTDModule/Value'], 'not set')}" },
+                  { "title": "Section", "value": "@{outputs('Compose_section_markdown')}" },
+                  { "title": "Owner", "value": "@{outputs('Compose_owner_name_markdown')}" },
+                  { "title": "Version", "value": "@{outputs('Compose_doc_version_markdown')}" },
+                  { "title": "Review due", "value": "@{outputs('Compose_review_due_date')}" },
+                  { "title": "Assignment", "value": "@{variables('AssignmentId')}" }
+                ]
+              },
+              {
+                "type": "TextBlock",
+                "text": "Review instructions",
+                "weight": "Bolder",
+                "spacing": "Medium",
+                "wrap": true
+              },
+              {
+                "type": "TextBlock",
+                "text": "Open the document, confirm the content is complete and consistent with the eCTD section, then respond to the approval request in the Approvals hub or in this chat. Approving moves the document to QC Pending. Rejecting returns it to Rejected and REQUIRES comments: a rejection with no comments is refused and the document is left In Review.",
+                "wrap": true,
+                "isSubtle": true
+              },
+              {
+                "type": "TextBlock",
+                "text": "If you do not respond within @{parameters('approvalTimeoutHours')} hours the request is escalated to the Regulatory Director. The approval stays open and assigned to you.",
+                "wrap": true,
+                "size": "Small",
+                "color": "Warning",
+                "spacing": "Medium"
+              }
+            ],
+            "actions": [
+              {
+                "type": "Action.OpenUrl",
+                "title": "Open document",
+                "url": "@{outputs('Compose_document_link')}"
+              },
+              {
+                "type": "Action.OpenUrl",
+                "title": "Open ReguFlow review queue",
+                "url": "@{parameters('registryAppUrl')}"
+              }
+            ]
+          }
+        },
+        "Post_review_request_card_to_reviewer": {
+          "type": "OpenApiConnection",
+          "runAfter": { "Compose_review_request_card": ["Succeeded"] },
+          "inputs": {
+            "host": {
+              "apiId": "/providers/Microsoft.PowerApps/apis/shared_teams",
+              "connectionName": "shared_teams",
+              "operationId": "PostCardToConversation"
+            },
+            "parameters": {
+              "poster": "Flow bot",
+              "location": "Chat with Flow bot",
+              "body": {
+                "recipient": "@{outputs('Compose_reviewer_upn')}",
+                "messageBody": "@{string(outputs('Compose_review_request_card'))}"
+              }
+            },
+            "authentication": "@parameters('$authentication')"
+          }
+        },
+        "Approval_branch": {
+          "type": "Scope",
+          "description": "Branch A of the parallel timeout pattern. Runs concurrently with Timeout_branch because both declare the same single predecessor. The card post is allowed to fail without suppressing the approval itself - the Approvals hub is the authoritative channel and a Teams outage must not silently cancel a review.",
+          "runAfter": { "Post_review_request_card_to_reviewer": ["Succeeded", "Failed", "TimedOut"] },
+          "actions": {
+            "Start_and_wait_for_an_approval": {
+              "type": "OpenApiConnection",
+              "description": "approvalType 'Basic' is Approve/Reject - First to respond. The connector has no native timeout parameter, which is why the wait is implemented as a sibling branch rather than on this action.",
+              "runAfter": {},
+              "inputs": {
+                "host": {
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_approvals",
+                  "connectionName": "shared_approvals",
+                  "operationId": "StartAndWaitForAnApproval"
+                },
+                "parameters": {
+                  "approvalType": "Basic",
+                  "ApprovalCreationInput/title": "Review @{outputs('Compose_document_id')} - @{coalesce(triggerOutputs()?['body/DocumentName'], 'untitled')}",
+                  "ApprovalCreationInput/assignedTo": "@{outputs('Compose_reviewer_upn')}",
+                  "ApprovalCreationInput/details": "Assignment @{variables('AssignmentId')}\n\neCTD module: @{coalesce(triggerOutputs()?['body/eCTDModule/Value'], 'not set')}\nSection: @{coalesce(triggerOutputs()?['body/Section'], 'not set')}\nOwner: @{outputs('Compose_owner_upn')}\nVersion: @{coalesce(triggerOutputs()?['body/DocVersion'], 'not set')}\nReview due: @{outputs('Compose_review_due_date')}\n\nApprove to move the document to QC Pending. Reject to return it to Rejected; rejection comments are MANDATORY and are appended to the document Comments history. A rejection submitted with no comments is refused and the document stays In Review.",
+                  "ApprovalCreationInput/itemLink": "@{outputs('Compose_document_link')}",
+                  "ApprovalCreationInput/itemLinkDescription": "Open @{outputs('Compose_document_id')}"
+                },
+                "authentication": "@parameters('$authentication')"
+              }
+            }
+          }
+        },
+        "Timeout_branch": {
+          "type": "Scope",
+          "description": "Branch B of the parallel timeout pattern, implementing contract approvalFlow.timeoutHours = 72 (PT72H). Logic Apps cannot cancel a sibling branch, so this branch waits the full window and then checks whether the approval already returned. Contract approvalFlow.onTimeout is escalateToRegulatoryDirector: the approval is deliberately NOT cancelled, it stays assigned to the reviewer and the director is told it is late.",
+          "runAfter": { "Post_review_request_card_to_reviewer": ["Succeeded", "Failed", "TimedOut"] },
+          "actions": {
+            "Wait_for_approval_timeout": {
+              "type": "Wait",
+              "runAfter": {},
+              "inputs": {
+                "interval": {
+                  "count": "@parameters('approvalTimeoutHours')",
+                  "unit": "Hour"
+                }
+              }
+            },
+            "Get_assignment_state": {
+              "type": "OpenApiConnection",
+              "description": "RUNTIME R-M1. The old check read a Logic Apps VARIABLE set by the sibling branch, and a variable is not a safe hand-off across parallel branches: the timeout branch could read it as still false while the approval branch was mid-write, and the document was then approved AND reported to the director as overdue in the same run. The assignment row is durable shared state and settles the question by itself.",
+              "runAfter": { "Wait_for_approval_timeout": ["Succeeded"] },
+              "inputs": {
+                "host": {
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+                  "connectionName": "shared_sharepointonline",
+                  "operationId": "GetItem"
+                },
+                "parameters": {
+                  "dataset": "@parameters('spSiteUrl')",
+                  "table": "@parameters('reviewAssignmentsList')",
+                  "id": "@body('Create_review_assignment')?['ID']"
+                },
+                "authentication": "@parameters('$authentication')"
+              },
+              "runtimeConfiguration": {
+                "retryPolicy": { "type": "exponential", "count": 3, "interval": "PT10S", "minimumInterval": "PT5S", "maximumInterval": "PT1M" }
+              }
+            },
+            "Condition_approval_still_outstanding": {
+              "type": "If",
+              "runAfter": { "Get_assignment_state": ["Succeeded"] },
+              "expression": {
+                "and": [{ "not": { "equals": ["@string(coalesce(body('Get_assignment_state')?['ReviewStatus']?['Value'], ''))", "Complete"] } }]
+              },
+              "actions": {
+                "Compose_timeout_card": {
+                  "type": "Compose",
+                  "runAfter": {},
+                  "inputs": {
+                    "type": "AdaptiveCard",
+                    "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                    "version": "1.4",
+                    "speak": "A ReguFlow review request has passed its 72 hour deadline.",
+                    "body": [
+                      {
+                        "type": "Container",
+                        "style": "attention",
+                        "bleed": true,
+                        "items": [
+                          {
+                            "type": "TextBlock",
+                            "text": "Review overdue - @{parameters('approvalTimeoutHours')} hour timeout reached",
+                            "weight": "Bolder",
+                            "size": "Medium",
+                            "wrap": true
+                          },
+                          {
+                            "type": "TextBlock",
+                            "text": "The approval is still open and still assigned to the reviewer",
+                            "isSubtle": true,
+                            "spacing": "None",
+                            "wrap": true
+                          }
+                        ]
+                      },
+                      {
+                        "type": "TextBlock",
+                        "text": "**@{outputs('Compose_document_id_markdown')}** - @{outputs('Compose_document_name_markdown')}",
+                        "weight": "Bolder",
+                        "wrap": true,
+                        "spacing": "Medium"
+                      },
+                      {
+                        "type": "FactSet",
+                        "facts": [
+                          { "title": "Reviewer", "value": "@{outputs('Compose_reviewer_upn')}" },
+                          { "title": "Owner", "value": "@{outputs('Compose_owner_name_markdown')}" },
+                          { "title": "eCTD module", "value": "@{coalesce(triggerOutputs()?['body/eCTDModule/Value'], 'not set')}" },
+                          { "title": "Assignment", "value": "@{variables('AssignmentId')}" },
+                          { "title": "Assignment status", "value": "@{coalesce(body('Get_assignment_state')?['ReviewStatus']?['Value'], 'unknown')}" },
+                          { "title": "Requested", "value": "@{formatDateTime(triggerOutputs()?['body/Modified'], 'yyyy-MM-dd HH:mm')} UTC" }
+                        ]
+                      },
+                      {
+                        "type": "TextBlock",
+                        "text": "No response was received within @{parameters('approvalTimeoutHours')} hours. The approval has not been cancelled or reassigned; the reviewer can still act on it and the document remains In Review. Reassign the Reviewer in ReguFlow if the review needs to move.",
+                        "wrap": true
+                      }
+                    ],
+                    "actions": [
+                      {
+                        "type": "Action.OpenUrl",
+                        "title": "Open document",
+                        "url": "@{outputs('Compose_document_link')}"
+                      }
+                    ]
+                  }
+                },
+                "Post_timeout_card_to_director": {
+                  "type": "OpenApiConnection",
+                  "runAfter": { "Compose_timeout_card": ["Succeeded"] },
+                  "inputs": {
+                    "host": {
+                      "apiId": "/providers/Microsoft.PowerApps/apis/shared_teams",
+                      "connectionName": "shared_teams",
+                      "operationId": "PostCardToConversation"
+                    },
+                    "parameters": {
+                      "poster": "Flow bot",
+                      "location": "Chat with Flow bot",
+                      "body": {
+                        "recipient": "@parameters('regulatoryDirectorEmail')",
+                        "messageBody": "@{string(outputs('Compose_timeout_card'))}"
+                      }
+                    },
+                    "authentication": "@parameters('$authentication')"
+                  }
+                },
+                "Post_timeout_card_to_channel": {
+                  "type": "OpenApiConnection",
+                  "runAfter": { "Post_timeout_card_to_director": ["Succeeded", "Failed", "TimedOut"] },
+                  "inputs": {
+                    "host": {
+                      "apiId": "/providers/Microsoft.PowerApps/apis/shared_teams",
+                      "connectionName": "shared_teams",
+                      "operationId": "PostCardToConversation"
+                    },
+                    "parameters": {
+                      "poster": "Flow bot",
+                      "location": "Channel",
+                      "body": {
+                        "recipient": {
+                          "groupId": "@parameters('regulatoryTeamGroupId')",
+                          "channelId": "@parameters('regulatoryChannelId')"
+                        },
+                        "messageBody": "@{string(outputs('Compose_timeout_card'))}"
+                      }
+                    },
+                    "authentication": "@parameters('$authentication')"
+                  }
+                }
+              },
+              "else": { "actions": {} }
+            }
+          }
+        },
+        "Compose_responder": {
+          "type": "Compose",
+          "description": "SECURITY M3. An approval can be reassigned in the Approvals hub, so the person who answered is not necessarily the Reviewer named on the row. The responder's own identity is what the audit trail records; the Reviewer column is only the fallback when the connector does not return one.",
+          "runAfter": { "Approval_branch": ["Succeeded"] },
+          "inputs": "@toLower(trim(string(coalesce(first(body('Start_and_wait_for_an_approval')?['responses'])?['responder']?['email'], first(body('Start_and_wait_for_an_approval')?['responses'])?['responder']?['userPrincipalName'], first(body('Start_and_wait_for_an_approval')?['responses'])?['responder']?['id'], outputs('Compose_reviewer_upn')))))"
+        },
+        "Compose_reviewer_comments": {
+          "type": "Compose",
+          "runAfter": { "Compose_responder": ["Succeeded"] },
+          "inputs": "@trim(string(coalesce(first(body('Start_and_wait_for_an_approval')?['responses'])?['comments'], '')))"
+        },
+        "Compose_reviewer_comments_markdown": {
+          "type": "Compose",
+          "runAfter": { "Compose_reviewer_comments": ["Succeeded"] },
+          "inputs": "@replace(replace(replace(replace(replace(replace(outputs('Compose_reviewer_comments'), '\\', '\\\\'), '*', '\\*'), '_', '\\_'), '[', '\\['), ']', '\\]'), '`', '\\`')"
+        },
+        "Compose_audit_document_id": {
+          "type": "Compose",
+          "runAfter": { "Compose_reviewer_comments_markdown": ["Succeeded"] },
+          "inputs": "@take(outputs('Compose_document_id'), parameters('documentIdMaxLength'))"
+        },
+        "Switch_on_approval_outcome": {
+          "type": "Switch",
+          "description": "Depends only on Approval_branch, never on Timeout_branch, so the reviewer's decision is applied the moment it arrives rather than after the 72 hour wait.",
+          "runAfter": { "Compose_audit_document_id": ["Succeeded"] },
+          "expression": "@body('Start_and_wait_for_an_approval')?['outcome']",
+          "cases": {
+            "Case_approved": {
+              "case": "Approve",
+              "actions": {
+                "Update_assignment_as_approved": {
+                  "type": "OpenApiConnection",
+                  "description": "WRITE ONE (contract approvalFlow.writeOrder = assignmentBeforeRegistry). The approval evidence the reviewApproved guard reads is recorded BEFORE the registry status moves, so a throttled second write can only ever leave the document In Review with a completed assignment - a state the director can act on - instead of at QC Pending with nothing behind it.",
+                  "runAfter": {},
+                  "inputs": {
+                    "host": {
+                      "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+                      "connectionName": "shared_sharepointonline",
+                      "operationId": "PatchItem"
+                    },
+                    "parameters": {
+                      "dataset": "@parameters('spSiteUrl')",
+                      "table": "@parameters('reviewAssignmentsList')",
+                      "id": "@body('Create_review_assignment')?['ID']",
+                      "item/ReviewStatus/Value": "Complete",
+                      "item/ReviewOutcome/Value": "Approved",
+                      "item/CompletedDate": "@{utcNow()}",
+                      "item/ReviewerComments": "@{outputs('Compose_reviewer_comments')}"
+                    },
+                    "authentication": "@parameters('$authentication')"
+                  },
+                  "runtimeConfiguration": {
+                    "retryPolicy": { "type": "exponential", "count": 4, "interval": "PT10S", "minimumInterval": "PT5S", "maximumInterval": "PT1M" }
+                  }
+                },
+                "Update_registry_status_to_QC_Pending": {
+                  "type": "OpenApiConnection",
+                  "description": "WRITE TWO. Contract approvalFlow.onApprove.setStatus and statusMachine transition 'In Review' -> 'QC Pending'.",
+                  "runAfter": { "Update_assignment_as_approved": ["Succeeded"] },
+                  "inputs": {
+                    "host": {
+                      "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+                      "connectionName": "shared_sharepointonline",
+                      "operationId": "PatchItem"
+                    },
+                    "parameters": {
+                      "dataset": "@parameters('spSiteUrl')",
+                      "table": "@parameters('documentRegistryList')",
+                      "id": "@triggerOutputs()?['body/ID']",
+                      "item/Status/Value": "QC Pending"
+                    },
+                    "authentication": "@parameters('$authentication')"
+                  },
+                  "runtimeConfiguration": {
+                    "retryPolicy": { "type": "exponential", "count": 4, "interval": "PT10S", "minimumInterval": "PT5S", "maximumInterval": "PT1M" }
+                  }
+                },
+                "Write_review_submitted_audit_row_approved": {
+                  "type": "OpenApiConnection",
+                  "description": "Contract lists[AuditLog].Action 'ReviewSubmitted'. ActorUser is the identity that actually responded, which is the only place that identity is preserved: ReviewAssignments has no responder column, so a reassigned approval would otherwise leave a record saying Reviewer=X while Y approved.",
+                  "runAfter": { "Update_registry_status_to_QC_Pending": ["Succeeded", "Failed", "TimedOut"] },
+                  "inputs": {
+                    "host": {
+                      "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+                      "connectionName": "shared_sharepointonline",
+                      "operationId": "PostItem"
+                    },
+                    "parameters": {
+                      "dataset": "@parameters('spSiteUrl')",
+                      "table": "@parameters('auditLogList')",
+                      "item/EventTimestamp": "@{formatDateTime(utcNow(), 'yyyy-MM-ddTHH:mm:ssZ')}",
+                      "item/ActorUserClaims": "@{outputs('Compose_responder')}",
+                      "item/Action/Value": "ReviewSubmitted",
+                      "item/RegistryDocumentIDId": "@triggerOutputs()?['body/ID']",
+                      "item/DocumentIDText": "@{outputs('Compose_audit_document_id')}",
+                      "item/OldValue": "@{take(concat('Assignment=', variables('AssignmentId'), '; AssignedReviewer=', outputs('Compose_reviewer_upn')), parameters('valueMaxLength'))}",
+                      "item/NewValue": "@{take(concat('Outcome=Approved; Responder=', outputs('Compose_responder'), '; RegistryStatus=', if(equals(actions('Update_registry_status_to_QC_Pending')?['status'], 'Succeeded'), 'QC Pending', 'UNCHANGED - the registry write failed after the assignment was recorded')), parameters('valueMaxLength'))}"
+                    },
+                    "authentication": "@parameters('$authentication')"
+                  },
+                  "runtimeConfiguration": {
+                    "retryPolicy": { "type": "exponential", "count": 3, "interval": "PT10S", "minimumInterval": "PT5S", "maximumInterval": "PT1M" }
+                  }
+                },
+                "Compose_owner_approved_card": {
+                  "type": "Compose",
+                  "runAfter": { "Write_review_submitted_audit_row_approved": ["Succeeded", "Failed", "TimedOut"] },
+                  "inputs": {
+                    "type": "AdaptiveCard",
+                    "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                    "version": "1.4",
+                    "speak": "Your ReguFlow document was approved by the reviewer.",
+                    "body": [
+                      {
+                        "type": "Container",
+                        "style": "good",
+                        "bleed": true,
+                        "items": [
+                          {
+                            "type": "TextBlock",
+                            "text": "Review approved",
+                            "weight": "Bolder",
+                            "size": "Medium",
+                            "wrap": true
+                          },
+                          {
+                            "type": "TextBlock",
+                            "text": "The document has moved to QC Pending",
+                            "isSubtle": true,
+                            "spacing": "None",
+                            "wrap": true
+                          }
+                        ]
+                      },
+                      {
+                        "type": "TextBlock",
+                        "text": "**@{outputs('Compose_document_id_markdown')}** - @{outputs('Compose_document_name_markdown')}",
+                        "weight": "Bolder",
+                        "wrap": true,
+                        "spacing": "Medium"
+                      },
+                      {
+                        "type": "FactSet",
+                        "facts": [
+                          { "title": "Assigned reviewer", "value": "@{outputs('Compose_reviewer_upn')}" },
+                          { "title": "Responded by", "value": "@{outputs('Compose_responder')}" },
+                          { "title": "Assignment", "value": "@{variables('AssignmentId')}" },
+                          { "title": "New status", "value": "QC Pending" },
+                          { "title": "Completed", "value": "@{formatDateTime(utcNow(), 'yyyy-MM-dd HH:mm')} UTC" }
+                        ]
+                      },
+                      {
+                        "type": "TextBlock",
+                        "text": "Reviewer comments: @{if(empty(outputs('Compose_reviewer_comments_markdown')), 'none', outputs('Compose_reviewer_comments_markdown'))}",
+                        "wrap": true,
+                        "isSubtle": true
+                      },
+                      {
+                        "type": "TextBlock",
+                        "text": "Final sign-off from QC Pending to Approved is a Regulatory Director action. Associates cannot self-approve; this is the segregation of duties control.",
+                        "wrap": true,
+                        "size": "Small",
+                        "isSubtle": true,
+                        "spacing": "Medium"
+                      }
+                    ],
+                    "actions": [
+                      {
+                        "type": "Action.OpenUrl",
+                        "title": "Open ReguFlow registry",
+                        "url": "@{parameters('registryAppUrl')}"
+                      }
+                    ]
+                  }
+                },
+                "Notify_owner_approved": {
+                  "type": "OpenApiConnection",
+                  "runAfter": { "Compose_owner_approved_card": ["Succeeded"] },
+                  "inputs": {
+                    "host": {
+                      "apiId": "/providers/Microsoft.PowerApps/apis/shared_teams",
+                      "connectionName": "shared_teams",
+                      "operationId": "PostCardToConversation"
+                    },
+                    "parameters": {
+                      "poster": "Flow bot",
+                      "location": "Chat with Flow bot",
+                      "body": {
+                        "recipient": "@{if(empty(outputs('Compose_owner_upn')), parameters('regulatoryDirectorEmail'), outputs('Compose_owner_upn'))}",
+                        "messageBody": "@{string(outputs('Compose_owner_approved_card'))}"
+                      }
+                    },
+                    "authentication": "@parameters('$authentication')"
+                  }
+                },
+                "Condition_registry_write_failed_on_approve": {
+                  "type": "If",
+                  "description": "The assignment says Approved but the registry status did not move. That is the RECOVERABLE half of the old deadlock: the reviewApproved guard is satisfied, so the director can complete the transition by hand. They are told rather than left to discover it.",
+                  "runAfter": { "Notify_owner_approved": ["Succeeded", "Failed", "TimedOut"] },
+                  "expression": {
+                    "and": [{ "not": { "equals": ["@actions('Update_registry_status_to_QC_Pending')?['status']", "Succeeded"] } }]
+                  },
+                  "actions": {
+                    "Compose_registry_write_failed_card": {
+                      "type": "Compose",
+                      "runAfter": {},
+                      "inputs": {
+                        "type": "AdaptiveCard",
+                        "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                        "version": "1.4",
+                        "speak": "A ReguFlow approval was recorded but the document status did not move.",
+                        "body": [
+                          {
+                            "type": "Container",
+                            "style": "warning",
+                            "bleed": true,
+                            "items": [
+                              {
+                                "type": "TextBlock",
+                                "text": "Approval recorded, status not updated",
+                                "weight": "Bolder",
+                                "size": "Medium",
+                                "wrap": true
+                              },
+                              {
+                                "type": "TextBlock",
+                                "text": "The document is still In Review with a completed, approved assignment",
+                                "isSubtle": true,
+                                "spacing": "None",
+                                "wrap": true
+                              }
+                            ]
+                          },
+                          {
+                            "type": "TextBlock",
+                            "text": "**@{outputs('Compose_document_id_markdown')}** - @{outputs('Compose_document_name_markdown')}",
+                            "weight": "Bolder",
+                            "wrap": true,
+                            "spacing": "Medium"
+                          },
+                          {
+                            "type": "TextBlock",
+                            "text": "The reviewer approved assignment @{variables('AssignmentId')} and that outcome IS recorded, so the reviewApproved guard is satisfied and you can move the document to QC Pending yourself. No approval evidence was lost.",
+                            "wrap": true
+                          }
+                        ],
+                        "actions": [
+                          {
+                            "type": "Action.OpenUrl",
+                            "title": "Open ReguFlow registry",
+                            "url": "@{parameters('registryAppUrl')}"
+                          }
+                        ]
+                      }
+                    },
+                    "Notify_director_registry_write_failed": {
+                      "type": "OpenApiConnection",
+                      "runAfter": { "Compose_registry_write_failed_card": ["Succeeded"] },
+                      "inputs": {
+                        "host": {
+                          "apiId": "/providers/Microsoft.PowerApps/apis/shared_teams",
+                          "connectionName": "shared_teams",
+                          "operationId": "PostCardToConversation"
+                        },
+                        "parameters": {
+                          "poster": "Flow bot",
+                          "location": "Chat with Flow bot",
+                          "body": {
+                            "recipient": "@parameters('regulatoryDirectorEmail')",
+                            "messageBody": "@{string(outputs('Compose_registry_write_failed_card'))}"
+                          }
+                        },
+                        "authentication": "@parameters('$authentication')"
+                      }
+                    }
+                  },
+                  "else": { "actions": {} }
+                }
+              }
+            },
+            "Case_rejected": {
+              "case": "Reject",
+              "actions": {
+                "Condition_reject_comments_missing": {
+                  "type": "If",
+                  "description": "CONTRACT GUARD reviewerCommentsPresent (runtime R-H9). The old code substituted the literal 'No comments supplied.' and wrote Status='Rejected' anyway, which is precisely the guard the canvas app enforces and the flow bypassed. A rejection with no justification is not a rejection: the status is left untouched, the reviewer is told, and the run fails so the event is visible. The assignment is still completed with ReviewOutcome='Rejected' and empty comments, which (a) records what the reviewer actually did, (b) leaves reviewApproved false so nobody can sign the document off on the strength of it, and (c) releases the duplicate-approval guard so a fresh, properly justified review can be raised.",
+                  "runAfter": {},
+                  "expression": {
+                    "and": [{ "equals": ["@empty(outputs('Compose_reviewer_comments'))", true] }]
+                  },
+                  "actions": {
+                    "Update_assignment_as_rejected_without_comments": {
+                      "type": "OpenApiConnection",
+                      "runAfter": {},
+                      "inputs": {
+                        "host": {
+                          "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+                          "connectionName": "shared_sharepointonline",
+                          "operationId": "PatchItem"
+                        },
+                        "parameters": {
+                          "dataset": "@parameters('spSiteUrl')",
+                          "table": "@parameters('reviewAssignmentsList')",
+                          "id": "@body('Create_review_assignment')?['ID']",
+                          "item/ReviewStatus/Value": "Complete",
+                          "item/ReviewOutcome/Value": "Rejected",
+                          "item/CompletedDate": "@{utcNow()}",
+                          "item/ReviewerComments": ""
+                        },
+                        "authentication": "@parameters('$authentication')"
+                      },
+                      "runtimeConfiguration": {
+                        "retryPolicy": { "type": "exponential", "count": 4, "interval": "PT10S", "minimumInterval": "PT5S", "maximumInterval": "PT1M" }
+                      }
+                    },
+                    "Write_review_submitted_audit_row_blocked": {
+                      "type": "OpenApiConnection",
+                      "runAfter": { "Update_assignment_as_rejected_without_comments": ["Succeeded", "Failed", "TimedOut"] },
+                      "inputs": {
+                        "host": {
+                          "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+                          "connectionName": "shared_sharepointonline",
+                          "operationId": "PostItem"
+                        },
+                        "parameters": {
+                          "dataset": "@parameters('spSiteUrl')",
+                          "table": "@parameters('auditLogList')",
+                          "item/EventTimestamp": "@{formatDateTime(utcNow(), 'yyyy-MM-ddTHH:mm:ssZ')}",
+                          "item/ActorUserClaims": "@{outputs('Compose_responder')}",
+                          "item/Action/Value": "ReviewSubmitted",
+                          "item/RegistryDocumentIDId": "@triggerOutputs()?['body/ID']",
+                          "item/DocumentIDText": "@{outputs('Compose_audit_document_id')}",
+                          "item/OldValue": "@{take(concat('Assignment=', variables('AssignmentId'), '; AssignedReviewer=', outputs('Compose_reviewer_upn')), parameters('valueMaxLength'))}",
+                          "item/NewValue": "@{take(concat('Outcome=Rejected; Responder=', outputs('Compose_responder'), '; RegistryStatus=UNCHANGED - refused, the contract guard reviewerCommentsPresent requires comments with this rejection'), parameters('valueMaxLength'))}"
+                        },
+                        "authentication": "@parameters('$authentication')"
+                      }
+                    },
+                    "Compose_comments_required_card": {
+                      "type": "Compose",
+                      "runAfter": { "Write_review_submitted_audit_row_blocked": ["Succeeded", "Failed", "TimedOut"] },
+                      "inputs": {
+                        "type": "AdaptiveCard",
+                        "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                        "version": "1.4",
+                        "speak": "A ReguFlow rejection was refused because it carried no comments.",
+                        "body": [
+                          {
+                            "type": "Container",
+                            "style": "attention",
+                            "bleed": true,
+                            "items": [
+                              {
+                                "type": "TextBlock",
+                                "text": "Rejection not applied - comments are mandatory",
+                                "weight": "Bolder",
+                                "size": "Medium",
+                                "wrap": true
+                              },
+                              {
+                                "type": "TextBlock",
+                                "text": "The document status has NOT been changed",
+                                "isSubtle": true,
+                                "spacing": "None",
+                                "wrap": true
+                              }
+                            ]
+                          },
+                          {
+                            "type": "TextBlock",
+                            "text": "**@{outputs('Compose_document_id_markdown')}** - @{outputs('Compose_document_name_markdown')}",
+                            "weight": "Bolder",
+                            "wrap": true,
+                            "spacing": "Medium"
+                          },
+                          {
+                            "type": "TextBlock",
+                            "text": "A rejection has to say why. The contract guard reviewerCommentsPresent requires comments supplied WITH the rejection, so this one was not applied and the document is still In Review. Ask the owner to send it for review again, then reject it with your reasons, or record them in the document Comments and ask the Regulatory Director to reject it for you.",
+                            "wrap": true
+                          }
+                        ],
+                        "actions": [
+                          {
+                            "type": "Action.OpenUrl",
+                            "title": "Open ReguFlow",
+                            "url": "@{parameters('registryAppUrl')}"
+                          }
+                        ]
+                      }
+                    },
+                    "Notify_responder_comments_required": {
+                      "type": "OpenApiConnection",
+                      "runAfter": { "Compose_comments_required_card": ["Succeeded"] },
+                      "inputs": {
+                        "host": {
+                          "apiId": "/providers/Microsoft.PowerApps/apis/shared_teams",
+                          "connectionName": "shared_teams",
+                          "operationId": "PostCardToConversation"
+                        },
+                        "parameters": {
+                          "poster": "Flow bot",
+                          "location": "Chat with Flow bot",
+                          "body": {
+                            "recipient": "@{outputs('Compose_responder')}",
+                            "messageBody": "@{string(outputs('Compose_comments_required_card'))}"
+                          }
+                        },
+                        "authentication": "@parameters('$authentication')"
+                      }
+                    },
+                    "Terminate_rejection_without_comments": {
+                      "type": "Terminate",
+                      "runAfter": { "Notify_responder_comments_required": ["Succeeded", "Failed", "TimedOut"] },
+                      "inputs": {
+                        "runStatus": "Failed",
+                        "runError": {
+                          "code": "ReguFlowRejectionCommentsRequired",
+                          "message": "The reviewer rejected the document with no comments, which the contract guard reviewerCommentsPresent forbids. The registry status was NOT changed; the assignment records the attempt and the responder has been notified."
+                        }
+                      }
+                    }
+                  },
+                  "else": {
+                    "actions": {
+                      "Get_current_registry_item": {
+                        "type": "OpenApiConnection",
+                        "description": "APPEND-ONLY COMMENTS. Contract DocumentRegistry.Comments is appendOnly with list versioning enabled, but the SharePoint connector PATCH still overwrites the visible field value. The existing text is therefore read first and the new entry concatenated onto it. This is a READ, so it does not affect the assignment-before-registry write order.",
+                        "runAfter": {},
+                        "inputs": {
+                          "host": {
+                            "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+                            "connectionName": "shared_sharepointonline",
+                            "operationId": "GetItem"
+                          },
+                          "parameters": {
+                            "dataset": "@parameters('spSiteUrl')",
+                            "table": "@parameters('documentRegistryList')",
+                            "id": "@triggerOutputs()?['body/ID']"
+                          },
+                          "authentication": "@parameters('$authentication')"
+                        }
+                      },
+                      "Compose_appended_comments": {
+                        "type": "Compose",
+                        "description": "decodeUriComponent('%0A') yields a literal newline; Logic Apps string literals have no backslash escapes. The entry names the RESPONDER, not the assigned reviewer, because an approval can be reassigned and the history has to record who actually acted.",
+                        "runAfter": { "Get_current_registry_item": ["Succeeded"] },
+                        "inputs": "@concat(if(empty(coalesce(body('Get_current_registry_item')?['Comments'], '')), '', concat(coalesce(body('Get_current_registry_item')?['Comments'], ''), decodeUriComponent('%0A%0A'))), '[', formatDateTime(utcNow(), 'yyyy-MM-dd HH:mm'), ' UTC] Rejected by ', outputs('Compose_responder'), ' (', variables('AssignmentId'), '): ', outputs('Compose_reviewer_comments'))"
+                      },
+                      "Update_assignment_as_rejected": {
+                        "type": "OpenApiConnection",
+                        "description": "WRITE ONE (contract approvalFlow.writeOrder = assignmentBeforeRegistry).",
+                        "runAfter": { "Compose_appended_comments": ["Succeeded"] },
+                        "inputs": {
+                          "host": {
+                            "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+                            "connectionName": "shared_sharepointonline",
+                            "operationId": "PatchItem"
+                          },
+                          "parameters": {
+                            "dataset": "@parameters('spSiteUrl')",
+                            "table": "@parameters('reviewAssignmentsList')",
+                            "id": "@body('Create_review_assignment')?['ID']",
+                            "item/ReviewStatus/Value": "Complete",
+                            "item/ReviewOutcome/Value": "Rejected",
+                            "item/CompletedDate": "@{utcNow()}",
+                            "item/ReviewerComments": "@{outputs('Compose_reviewer_comments')}"
+                          },
+                          "authentication": "@parameters('$authentication')"
+                        },
+                        "runtimeConfiguration": {
+                          "retryPolicy": { "type": "exponential", "count": 4, "interval": "PT10S", "minimumInterval": "PT5S", "maximumInterval": "PT1M" }
+                        }
+                      },
+                      "Update_registry_status_to_Rejected": {
+                        "type": "OpenApiConnection",
+                        "description": "WRITE TWO. Contract approvalFlow.onReject: setStatus 'Rejected', appendComments true.",
+                        "runAfter": { "Update_assignment_as_rejected": ["Succeeded"] },
+                        "inputs": {
+                          "host": {
+                            "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+                            "connectionName": "shared_sharepointonline",
+                            "operationId": "PatchItem"
+                          },
+                          "parameters": {
+                            "dataset": "@parameters('spSiteUrl')",
+                            "table": "@parameters('documentRegistryList')",
+                            "id": "@triggerOutputs()?['body/ID']",
+                            "item/Status/Value": "Rejected",
+                            "item/Comments": "@{outputs('Compose_appended_comments')}"
+                          },
+                          "authentication": "@parameters('$authentication')"
+                        },
+                        "runtimeConfiguration": {
+                          "retryPolicy": { "type": "exponential", "count": 4, "interval": "PT10S", "minimumInterval": "PT5S", "maximumInterval": "PT1M" }
+                        }
+                      },
+                      "Write_review_submitted_audit_row_rejected": {
+                        "type": "OpenApiConnection",
+                        "runAfter": { "Update_registry_status_to_Rejected": ["Succeeded", "Failed", "TimedOut"] },
+                        "inputs": {
+                          "host": {
+                            "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+                            "connectionName": "shared_sharepointonline",
+                            "operationId": "PostItem"
+                          },
+                          "parameters": {
+                            "dataset": "@parameters('spSiteUrl')",
+                            "table": "@parameters('auditLogList')",
+                            "item/EventTimestamp": "@{formatDateTime(utcNow(), 'yyyy-MM-ddTHH:mm:ssZ')}",
+                            "item/ActorUserClaims": "@{outputs('Compose_responder')}",
+                            "item/Action/Value": "ReviewSubmitted",
+                            "item/RegistryDocumentIDId": "@triggerOutputs()?['body/ID']",
+                            "item/DocumentIDText": "@{outputs('Compose_audit_document_id')}",
+                            "item/OldValue": "@{take(concat('Assignment=', variables('AssignmentId'), '; AssignedReviewer=', outputs('Compose_reviewer_upn')), parameters('valueMaxLength'))}",
+                            "item/NewValue": "@{take(concat('Outcome=Rejected; Responder=', outputs('Compose_responder'), '; RegistryStatus=', if(equals(actions('Update_registry_status_to_Rejected')?['status'], 'Succeeded'), 'Rejected', 'UNCHANGED - the registry write failed after the assignment was recorded')), parameters('valueMaxLength'))}"
+                          },
+                          "authentication": "@parameters('$authentication')"
+                        },
+                        "runtimeConfiguration": {
+                          "retryPolicy": { "type": "exponential", "count": 3, "interval": "PT10S", "minimumInterval": "PT5S", "maximumInterval": "PT1M" }
+                        }
+                      },
+                      "Compose_owner_rejected_card": {
+                        "type": "Compose",
+                        "runAfter": { "Write_review_submitted_audit_row_rejected": ["Succeeded", "Failed", "TimedOut"] },
+                        "inputs": {
+                          "type": "AdaptiveCard",
+                          "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                          "version": "1.4",
+                          "speak": "Your ReguFlow document was rejected by the reviewer.",
+                          "body": [
+                            {
+                              "type": "Container",
+                              "style": "attention",
+                              "bleed": true,
+                              "items": [
+                                {
+                                  "type": "TextBlock",
+                                  "text": "Review rejected",
+                                  "weight": "Bolder",
+                                  "size": "Medium",
+                                  "wrap": true
+                                },
+                                {
+                                  "type": "TextBlock",
+                                  "text": "The document has moved to Rejected",
+                                  "isSubtle": true,
+                                  "spacing": "None",
+                                  "wrap": true
+                                }
+                              ]
+                            },
+                            {
+                              "type": "TextBlock",
+                              "text": "**@{outputs('Compose_document_id_markdown')}** - @{outputs('Compose_document_name_markdown')}",
+                              "weight": "Bolder",
+                              "wrap": true,
+                              "spacing": "Medium"
+                            },
+                            {
+                              "type": "FactSet",
+                              "facts": [
+                                { "title": "Assigned reviewer", "value": "@{outputs('Compose_reviewer_upn')}" },
+                                { "title": "Responded by", "value": "@{outputs('Compose_responder')}" },
+                                { "title": "Assignment", "value": "@{variables('AssignmentId')}" },
+                                { "title": "New status", "value": "Rejected" },
+                                { "title": "Completed", "value": "@{formatDateTime(utcNow(), 'yyyy-MM-dd HH:mm')} UTC" }
+                              ]
+                            },
+                            {
+                              "type": "TextBlock",
+                              "text": "Reviewer comments",
+                              "weight": "Bolder",
+                              "spacing": "Medium",
+                              "wrap": true
+                            },
+                            {
+                              "type": "TextBlock",
+                              "text": "@{outputs('Compose_reviewer_comments_markdown')}",
+                              "wrap": true
+                            },
+                            {
+                              "type": "TextBlock",
+                              "text": "The comments above have been appended to the document Comments history. Move the document back to Draft to rework it.",
+                              "wrap": true,
+                              "size": "Small",
+                              "isSubtle": true,
+                              "spacing": "Medium"
+                            }
+                          ],
+                          "actions": [
+                            {
+                              "type": "Action.OpenUrl",
+                              "title": "Open ReguFlow registry",
+                              "url": "@{parameters('registryAppUrl')}"
+                            }
+                          ]
+                        }
+                      },
+                      "Notify_owner_rejected": {
+                        "type": "OpenApiConnection",
+                        "runAfter": { "Compose_owner_rejected_card": ["Succeeded"] },
+                        "inputs": {
+                          "host": {
+                            "apiId": "/providers/Microsoft.PowerApps/apis/shared_teams",
+                            "connectionName": "shared_teams",
+                            "operationId": "PostCardToConversation"
+                          },
+                          "parameters": {
+                            "poster": "Flow bot",
+                            "location": "Chat with Flow bot",
+                            "body": {
+                              "recipient": "@{if(empty(outputs('Compose_owner_upn')), parameters('regulatoryDirectorEmail'), outputs('Compose_owner_upn'))}",
+                              "messageBody": "@{string(outputs('Compose_owner_rejected_card'))}"
+                            }
+                          },
+                          "authentication": "@parameters('$authentication')"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "actions": {
+              "Compose_unexpected_outcome": {
+                "type": "Compose",
+                "runAfter": {},
+                "inputs": {
+                  "message": "The approval returned an outcome that is neither Approve nor Reject. No status change was applied.",
+                  "documentId": "@{outputs('Compose_document_id')}",
+                  "assignmentId": "@{variables('AssignmentId')}",
+                  "outcome": "@body('Start_and_wait_for_an_approval')?['outcome']"
+                }
+              },
+              "Terminate_unexpected_outcome": {
+                "type": "Terminate",
+                "runAfter": { "Compose_unexpected_outcome": ["Succeeded"] },
+                "inputs": {
+                  "runStatus": "Failed",
+                  "runError": {
+                    "code": "ReguFlowUnexpectedApprovalOutcome",
+                    "message": "The Approvals connector returned an outcome other than Approve or Reject. The document status was left unchanged for manual triage."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "Terminate_after_outcome": {
+          "type": "Terminate",
+          "description": "Ends the run as soon as the reviewer has responded. This is what cancels the still-pending Wait in Timeout_branch, so an approval answered in ten minutes does not leave a run parked for 72 hours.",
+          "runAfter": { "Switch_on_approval_outcome": ["Succeeded"] },
+          "inputs": { "runStatus": "Succeeded" }
+        }
+      },
+      "outputs": {}
+    }
+  }
+}

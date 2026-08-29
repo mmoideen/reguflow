@@ -1,0 +1,194 @@
+{
+  "schemaVersion": "1.0.0.0",
+  "name": "ReguFlow-DocumentDeleted",
+  "properties": {
+    "displayName": "ReguFlow - Document Deleted Auditor",
+    "description": "Closes security finding H2 and implements contract auditing.recordDeletions. Regulatory Associates hold Contribute on the Document Registry, which includes DeleteListItems, and until now nothing in the system observed a deletion. Deleting a row silently removes the document from the readiness denominator - it RAISES the reported readiness score and destroys the record of why - and no other flow has a delete trigger, so the change left no trace at all in the 7 year Audit Log. This flow reacts to the SharePoint 'when an item is deleted' trigger on the Document Registry and writes a DocumentDeleted audit row (contract lists[AuditLog].Action). LIMITATIONS, stated rather than hidden: (1) the deleted item's field values are gone by the time the trigger fires, so the human-readable DocumentID is recovered from the most recent Audit Log row for the same registry item id, which is exactly what the new indexed DocumentIDText column exists for; (2) SharePoint's delete trigger does not carry the deleting user, so ActorUser falls back to the service account and the deleting principal must be read from the site recycle bin (DeletedBy) or the site collection audit log - the audit row records the deletion event, not an attribution claim it cannot support. A failure to write the row emails IT and fails the run; a deletion that is not recorded is a compliance incident, not a warning.",
+    "state": "Started",
+    "connectionReferences": {
+      "shared_sharepointonline": {
+        "connectionName": "shared-sharepointonl-reguflow-sharepoint",
+        "source": "Embedded",
+        "id": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+        "tier": "NotSpecified"
+      },
+      "shared_office365": {
+        "connectionName": "shared-office365-reguflow-outlook",
+        "source": "Embedded",
+        "id": "/providers/Microsoft.PowerApps/apis/shared_office365",
+        "tier": "NotSpecified"
+      }
+    },
+    "definition": {
+      "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+      "contentVersion": "1.0.0.0",
+      "parameters": {
+        "$connections": { "type": "Object", "defaultValue": {} },
+        "$authentication": { "type": "SecureObject", "defaultValue": {} },
+        "spSiteUrl": {
+          "type": "String",
+          "defaultValue": "https://contoso.sharepoint.com/sites/ReguFlow",
+          "metadata": { "description": "Absolute URL of the ReguFlow SharePoint site." }
+        },
+        "documentRegistryList": {
+          "type": "String",
+          "defaultValue": "Document Registry",
+          "metadata": { "description": "Contract lists[DocumentRegistry].title." }
+        },
+        "auditLogList": {
+          "type": "String",
+          "defaultValue": "Audit Log",
+          "metadata": { "description": "Contract lists[AuditLog].title." }
+        },
+        "serviceAccountEmail": {
+          "type": "String",
+          "defaultValue": "svc-reguflow@contoso.com",
+          "metadata": { "description": "ActorUser fallback. AuditLog.ActorUser is required and the delete trigger carries no user." }
+        },
+        "itAdminEmail": {
+          "type": "String",
+          "defaultValue": "it-admins@contoso.com",
+          "metadata": { "description": "Contract roles.ITAdmins. Notified when a deletion could not be recorded." }
+        },
+        "valueMaxLength": {
+          "type": "Int",
+          "defaultValue": 255,
+          "metadata": { "description": "Contract auditing.valueMaxLength." }
+        },
+        "documentIdMaxLength": {
+          "type": "Int",
+          "defaultValue": 16,
+          "metadata": { "description": "Contract lists[AuditLog].DocumentIDText.maxLength." }
+        }
+      },
+      "triggers": {
+        "When_an_item_is_deleted": {
+          "type": "OpenApiConnection",
+          "description": "SharePoint 'When an item is deleted' on the Document Registry. Unfiltered on purpose: a deletion by the service account would be just as significant as a deletion by a person, and this flow writes only to the Audit Log so it cannot re-trigger itself.",
+          "recurrence": { "frequency": "Minute", "interval": 1 },
+          "splitOn": "@triggerOutputs()?['body/value']",
+          "inputs": {
+            "host": {
+              "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+              "connectionName": "shared_sharepointonline",
+              "operationId": "GetOnDeletedItems"
+            },
+            "parameters": {
+              "dataset": "@parameters('spSiteUrl')",
+              "table": "@parameters('documentRegistryList')"
+            },
+            "authentication": "@parameters('$authentication')"
+          }
+        }
+      },
+      "actions": {
+        "Compose_deleted_item_id": {
+          "type": "Compose",
+          "runAfter": {},
+          "inputs": "@coalesce(triggerOutputs()?['body/ID'], triggerOutputs()?['body/Id'], 0)"
+        },
+        "Try_record_deletion": {
+          "type": "Scope",
+          "runAfter": { "Compose_deleted_item_id": ["Succeeded"] },
+          "actions": {
+            "Get_last_audit_row_for_item": {
+              "type": "OpenApiConnection",
+              "description": "Recovers the human-readable DocumentID for a row that no longer exists. RegistryDocumentID is an indexed lookup, so this is index served even against a 7 year Audit Log.",
+              "runAfter": {},
+              "inputs": {
+                "host": {
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+                  "connectionName": "shared_sharepointonline",
+                  "operationId": "GetItems"
+                },
+                "parameters": {
+                  "dataset": "@parameters('spSiteUrl')",
+                  "table": "@parameters('auditLogList')",
+                  "$filter": "RegistryDocumentIDId eq @{outputs('Compose_deleted_item_id')}",
+                  "$orderby": "ID desc",
+                  "$top": 1
+                },
+                "authentication": "@parameters('$authentication')"
+              }
+            },
+            "Compose_deleted_document_id": {
+              "type": "Compose",
+              "runAfter": { "Get_last_audit_row_for_item": ["Succeeded"] },
+              "inputs": "@take(string(coalesce(first(body('Get_last_audit_row_for_item')?['value'])?['DocumentIDText'], triggerOutputs()?['body/DocumentID'], 'unknown')), parameters('documentIdMaxLength'))"
+            },
+            "Create_document_deleted_row": {
+              "type": "OpenApiConnection",
+              "runAfter": { "Compose_deleted_document_id": ["Succeeded"] },
+              "inputs": {
+                "host": {
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+                  "connectionName": "shared_sharepointonline",
+                  "operationId": "PostItem"
+                },
+                "parameters": {
+                  "dataset": "@parameters('spSiteUrl')",
+                  "table": "@parameters('auditLogList')",
+                  "item/EventTimestamp": "@{formatDateTime(utcNow(), 'yyyy-MM-ddTHH:mm:ssZ')}",
+                  "item/ActorUserClaims": "@{coalesce(triggerOutputs()?['body/Editor/Claims'], triggerOutputs()?['body/Editor/Email'], parameters('serviceAccountEmail'))}",
+                  "item/Action/Value": "DocumentDeleted",
+                  "item/RegistryDocumentIDId": "@outputs('Compose_deleted_item_id')",
+                  "item/DocumentIDText": "@{outputs('Compose_deleted_document_id')}",
+                  "item/OldValue": "@{take(concat('DocumentID=', outputs('Compose_deleted_document_id'), '; lastAuditedValue=', string(coalesce(first(body('Get_last_audit_row_for_item')?['value'])?['NewValue'], 'none recorded'))), parameters('valueMaxLength'))}",
+                  "item/NewValue": "Deleted from the Document Registry"
+                },
+                "authentication": "@parameters('$authentication')"
+              }
+            }
+          }
+        },
+        "Catch_record_deletion": {
+          "type": "Scope",
+          "description": "A deletion that cannot be recorded is the exact failure this flow exists to prevent, so it is escalated immediately and the run is failed rather than logged and forgotten.",
+          "runAfter": { "Try_record_deletion": ["Failed", "TimedOut"] },
+          "actions": {
+            "Send_deletion_audit_failure": {
+              "type": "OpenApiConnection",
+              "runAfter": {},
+              "inputs": {
+                "host": {
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_office365",
+                  "connectionName": "shared_office365",
+                  "operationId": "SendEmailV2"
+                },
+                "parameters": {
+                  "emailMessage/To": "@parameters('itAdminEmail')",
+                  "emailMessage/Subject": "ACTION REQUIRED: ReguFlow could not audit the deletion of registry item @{outputs('Compose_deleted_item_id')}",
+                  "emailMessage/Body": "<html><body style=\"font-family:Segoe UI,Arial,sans-serif\"><h3>An unrecorded Document Registry deletion</h3><p>A row was deleted from the Document Registry and the DocumentDeleted audit entry could not be written. Recover the deleting principal and the document identity from the site recycle bin (DeletedBy / DeletedDate) and record the deletion manually; a document removed from the registry is also removed from the readiness denominator.</p><table cellpadding=\"6\" style=\"border-collapse:collapse\"><tr><td><strong>Registry item id</strong></td><td>@{outputs('Compose_deleted_item_id')}</td></tr><tr><td><strong>Detected (UTC)</strong></td><td>@{utcNow()}</td></tr></table><pre style=\"white-space:pre-wrap\">@{string(result('Try_record_deletion'))}</pre></body></html>",
+                  "emailMessage/Importance": "High"
+                },
+                "authentication": "@parameters('$authentication')"
+              }
+            },
+            "Terminate_deletion_unaudited": {
+              "type": "Terminate",
+              "runAfter": { "Send_deletion_audit_failure": ["Succeeded", "Failed", "TimedOut"] },
+              "inputs": {
+                "runStatus": "Failed",
+                "runError": {
+                  "code": "ReguFlowDeletionNotAudited",
+                  "message": "A Document Registry deletion could not be written to the Audit Log. IT has been notified. The run is marked Failed so the gap is visible in run history."
+                }
+              }
+            }
+          }
+        },
+        "Compose_run_summary": {
+          "type": "Compose",
+          "runAfter": { "Catch_record_deletion": ["Skipped"] },
+          "inputs": {
+            "itemId": "@outputs('Compose_deleted_item_id')",
+            "documentId": "@outputs('Compose_deleted_document_id')",
+            "action": "DocumentDeleted",
+            "recordedUtc": "@{utcNow()}"
+          }
+        }
+      },
+      "outputs": {}
+    }
+  }
+}

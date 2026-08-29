@@ -1,0 +1,1277 @@
+{
+  "schemaVersion": "1.0.0.0",
+  "name": "ReguFlow-DailyReminder",
+  "properties": {
+    "displayName": "ReguFlow - Daily Reminder and Escalation",
+    "description": "PRD 3.3.1 / 3.2.4. Runs daily at 08:00 America/New_York, finds every Document Registry item that is due today or overdue and not yet in a ready status, computes an escalation tier from contract escalation.tiers (0h / 48h / 168h), and sends ONE Teams adaptive card per owner. IDEMPOTENCY: an item is only notified when its computed tier is strictly greater than the EscalationLevel already stored on it; the new tier and LastReminderSent are then written back, so a second run on the same day is a no-op. The write-back is gated on every notification for that owner having been delivered, retries on failure, and reports a final failure to IT with its consequence spelled out, because a delivered notification whose write-back failed re-sends every morning for ever. PAGING: the registry is read with an ID cursor in a Do-until loop instead of a single $top=5000 with a pagination policy, which truncated SILENTLY once the registry passed the list view threshold (runtime R-M10); hitting the page limit fails the run rather than reporting a green run over a partial reminder set. ESCALATION IS NOT CHAINED BEHIND THE OWNER (runtime R-H2): tier 2, tier 3 and the director DM run whatever happened to the owner card, because the escalation exists precisely because the owner is unresponsive. HEARTBEAT (contract escalation.deadMansSwitch): the SystemState row Heartbeat|DailyReminder is written unconditionally at the end of EVERY run, including a run that found nothing to send, so FlowHealthMonitor can tell a quiet day from a dead flow. INJECTION: DocumentName, DocumentID, Section and the owner name are escaped once when the pending list is built - a Markdown-escaped variant for adaptive cards, an HTML-encoded variant for mail - and SharePointDocumentLink is allowlisted to the ReguFlow site.",
+    "state": "Started",
+    "connectionReferences": {
+      "shared_sharepointonline": {
+        "connectionName": "shared-sharepointonl-reguflow-sharepoint",
+        "source": "Embedded",
+        "id": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+        "tier": "NotSpecified"
+      },
+      "shared_teams": {
+        "connectionName": "shared-teams-reguflow-teams",
+        "source": "Embedded",
+        "id": "/providers/Microsoft.PowerApps/apis/shared_teams",
+        "tier": "NotSpecified"
+      },
+      "shared_office365users": {
+        "connectionName": "shared-office365users-reguflow-users",
+        "source": "Embedded",
+        "id": "/providers/Microsoft.PowerApps/apis/shared_office365users",
+        "tier": "NotSpecified"
+      },
+      "shared_office365": {
+        "connectionName": "shared-office365-reguflow-outlook",
+        "source": "Embedded",
+        "id": "/providers/Microsoft.PowerApps/apis/shared_office365",
+        "tier": "NotSpecified"
+      }
+    },
+    "definition": {
+      "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+      "contentVersion": "1.0.0.0",
+      "parameters": {
+        "$connections": { "type": "Object", "defaultValue": {} },
+        "$authentication": { "type": "SecureObject", "defaultValue": {} },
+        "spSiteUrl": {
+          "type": "String",
+          "defaultValue": "https://contoso.sharepoint.com/sites/ReguFlow",
+          "metadata": { "description": "Absolute URL of the ReguFlow SharePoint site. Also the allowlist prefix every document link in a card or an email must match; a link that points anywhere else is replaced with registryAppUrl." }
+        },
+        "documentRegistryList": {
+          "type": "String",
+          "defaultValue": "Document Registry",
+          "metadata": { "description": "Title (or GUID) of the Document Registry list. Contract lists[DocumentRegistry].title." }
+        },
+        "regulatoryDirectorEmail": {
+          "type": "String",
+          "defaultValue": "regulatory.director@contoso.com",
+          "metadata": { "description": "Recipient for tier 2 and tier 3 escalations." }
+        },
+        "itAdminEmail": {
+          "type": "String",
+          "defaultValue": "it-admins@contoso.com",
+          "metadata": { "description": "Recipient for run-level and partial failure reports." }
+        },
+        "regulatoryTeamGroupId": {
+          "type": "String",
+          "defaultValue": "${REGULATORY_TEAM_GROUP_ID}",
+          "metadata": { "description": "Entra group id of the Team that owns the Regulatory Affairs channel." }
+        },
+        "regulatoryChannelId": {
+          "type": "String",
+          "defaultValue": "19:9a1c7d3e5b8f42a0b6c4d2e1f70a5c93@thread.tacv2",
+          "metadata": { "description": "Channel id of the 'Regulatory Affairs' channel. Contract teams.regulatoryChannelName." }
+        },
+        "registryAppUrl": {
+          "type": "String",
+          "defaultValue": "https://apps.powerapps.com/play/e/default-contoso/a/reguflow-registry",
+          "metadata": { "description": "Deep link to the ReguFlow canvas app, used as the adaptive card fallback action." }
+        },
+        "flowTimeZone": {
+          "type": "String",
+          "defaultValue": "Eastern Standard Time",
+          "metadata": { "description": "Windows time zone id matching contract escalation.timezone (America/New_York). Observes daylight saving, unlike a raw UTC hour." }
+        },
+        "systemStateList": {
+          "type": "String",
+          "defaultValue": "ReguFlow System State",
+          "metadata": { "description": "Contract lists[SystemState].title. Holds the heartbeat this flow writes for the dead man's switch." }
+        },
+        "heartbeatKey": {
+          "type": "String",
+          "defaultValue": "Heartbeat|DailyReminder",
+          "metadata": { "description": "Contract escalation.deadMansSwitch.heartbeatKey. Written at the end of EVERY run, including one that found nothing to send, so FlowHealthMonitor can tell a quiet day from a dead flow." }
+        },
+        "registryPageSize": {
+          "type": "Int",
+          "defaultValue": 500,
+          "metadata": { "description": "Rows per page of the cursor-paged registry read. Kept well under contract limits.sharePointViewThreshold (5000) so no single request can approach the list view threshold." }
+        },
+        "maxRegistryPages": {
+          "type": "Int",
+          "defaultValue": 40,
+          "metadata": { "description": "Hard stop on the paging loop, so a filter that unexpectedly matches the whole list cannot run forever. registryPageSize x maxRegistryPages = 20000 rows, 40x contract limits.expectedDocumentCount. Hitting it is reported as a failure rather than silently truncating the reminder set." }
+        }
+      },
+      "triggers": {
+        "Recurrence_daily_at_08_00_Eastern": {
+          "type": "Recurrence",
+          "description": "Contract escalation.scheduleCron '0 8 * * *' in escalation.timezone. The timeZone property is set explicitly so the flow does not drift by an hour across daylight saving transitions.",
+          "recurrence": {
+            "frequency": "Day",
+            "interval": 1,
+            "timeZone": "Eastern Standard Time",
+            "startTime": "2026-01-01T08:00:00",
+            "schedule": {
+              "hours": ["8"],
+              "minutes": [0]
+            }
+          }
+        }
+      },
+      "actions": {
+        "Initialize_TodayLocalDateUtc": {
+          "type": "InitializeVariable",
+          "description": "Start of today's LOCAL calendar date, stamped at midnight Z. SharePoint DateOnly columns are stored at midnight UTC and are timezone independent, so the correct comparison basis is the local calendar date rendered as a midnight-Z instant, not the local midnight converted to UTC.",
+          "runAfter": {},
+          "inputs": {
+            "variables": [
+              {
+                "name": "TodayLocalDateUtc",
+                "type": "string",
+                "value": "@concat(formatDateTime(startOfDay(convertFromUtc(utcNow(), parameters('flowTimeZone'))), 'yyyy-MM-dd'), 'T00:00:00Z')"
+              }
+            ]
+          }
+        },
+        "Initialize_DueCutoffUtc": {
+          "type": "InitializeVariable",
+          "description": "Exclusive upper bound for the server-side DueDate filter: midnight-Z of tomorrow's local calendar date. 'DueDate lt cutoff' is therefore exactly 'due today or earlier'.",
+          "runAfter": { "Initialize_TodayLocalDateUtc": ["Succeeded"] },
+          "inputs": {
+            "variables": [
+              {
+                "name": "DueCutoffUtc",
+                "type": "string",
+                "value": "@concat(formatDateTime(addDays(startOfDay(convertFromUtc(utcNow(), parameters('flowTimeZone'))), 1), 'yyyy-MM-dd'), 'T00:00:00Z')"
+              }
+            ]
+          }
+        },
+        "Initialize_PendingItems": {
+          "type": "InitializeVariable",
+          "runAfter": { "Initialize_DueCutoffUtc": ["Succeeded"] },
+          "inputs": { "variables": [{ "name": "PendingItems", "type": "array", "value": [] }] }
+        },
+        "Initialize_FailureLog": {
+          "type": "InitializeVariable",
+          "runAfter": { "Initialize_PendingItems": ["Succeeded"] },
+          "inputs": { "variables": [{ "name": "FailureLog", "type": "array", "value": [] }] }
+        },
+        "Initialize_ManagerEmail": {
+          "type": "InitializeVariable",
+          "description": "Reset per owner inside the tier 3 branch. Empty string means the Entra manager lookup returned 404 and the escalation falls back to owner plus Regulatory Director.",
+          "runAfter": { "Initialize_FailureLog": ["Succeeded"] },
+          "inputs": { "variables": [{ "name": "ManagerEmail", "type": "string", "value": "" }] }
+        },
+        "Initialize_Cursor": {
+          "type": "InitializeVariable",
+          "description": "Paging cursor over the registry: the highest ID read so far. Contract limits.sharePointViewThreshold is 5000 and the old single $top=5000 read truncated SILENTLY once the registry grew past it (runtime R-M10), which would have quietly stopped reminding anybody about the newest documents.",
+          "runAfter": { "Initialize_ManagerEmail": ["Succeeded"] },
+          "inputs": { "variables": [{ "name": "Cursor", "type": "integer", "value": 0 }] }
+        },
+        "Initialize_MorePages": {
+          "type": "InitializeVariable",
+          "runAfter": { "Initialize_Cursor": ["Succeeded"] },
+          "inputs": { "variables": [{ "name": "MorePages", "type": "boolean", "value": true }] }
+        },
+        "Initialize_PagesRead": {
+          "type": "InitializeVariable",
+          "runAfter": { "Initialize_MorePages": ["Succeeded"] },
+          "inputs": { "variables": [{ "name": "PagesRead", "type": "integer", "value": 0 }] }
+        },
+        "Initialize_Truncated": {
+          "type": "InitializeVariable",
+          "description": "Set when the paging loop hits maxRegistryPages with more rows still to read. The run then FAILS at the end rather than reporting success over a partial reminder set.",
+          "runAfter": { "Initialize_PagesRead": ["Succeeded"] },
+          "inputs": { "variables": [{ "name": "Truncated", "type": "boolean", "value": false }] }
+        },
+        "Initialize_RunFailed": {
+          "type": "InitializeVariable",
+          "description": "Set by the Catch scope. The run is terminated as Failed only AFTER the heartbeat has been written, so the dead man's switch measures 'is this flow still executing' separately from 'did today's run succeed', which the failure email and run history already report.",
+          "runAfter": { "Initialize_Truncated": ["Succeeded"] },
+          "inputs": { "variables": [{ "name": "RunFailed", "type": "boolean", "value": false }] }
+        },
+        "Initialize_OwnerNotifyFailed": {
+          "type": "InitializeVariable",
+          "description": "Reset at the top of each owner iteration. When any notification for that owner failed, EscalationLevel is deliberately NOT advanced, so tomorrow's run retries instead of silently swallowing the escalation.",
+          "runAfter": { "Initialize_RunFailed": ["Succeeded"] },
+          "inputs": { "variables": [{ "name": "OwnerNotifyFailed", "type": "boolean", "value": false }] }
+        },
+        "Try": {
+          "type": "Scope",
+          "description": "Main body. Wrapped in a Try/Catch pair so a systemic failure is reported to IT rather than silently disappearing into run history.",
+          "runAfter": { "Initialize_OwnerNotifyFailed": ["Succeeded"] },
+          "actions": {
+            "Until_all_registry_pages_read": {
+              "type": "Until",
+              "description": "CURSOR PAGING. Each page is an index-served ODATA query ordered by ID with 'ID gt cursor' as the lead clause, so the reads stay under the view threshold no matter how large the registry becomes and nothing is dropped. A short page means the end of the result set; a full page means there is more to read. The loop's own limit is a safety net - the real stop condition is MorePages. limit.count must be a literal in a Logic Apps Until, so it mirrors the maxRegistryPages parameter default of 40; keep the two in step if either is changed.",
+              "runAfter": {},
+              "expression": "@equals(variables('MorePages'), false)",
+              "limit": { "count": 40, "timeout": "PT1H" },
+              "actions": {
+                "Get_pending_documents_page": {
+                  "type": "OpenApiConnection",
+                  "description": "Server-side ODATA filter using only indexed columns (ID, DueDate, Status). ID leads so the page is served from the primary key; the DueDate range clause is next, because SharePoint cannot satisfy a negative operator (ne) from an index and so the 'ne' clauses must come last.",
+                  "runAfter": {},
+                  "inputs": {
+                    "host": {
+                      "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+                      "connectionName": "shared_sharepointonline",
+                      "operationId": "GetItems"
+                    },
+                    "parameters": {
+                      "dataset": "@parameters('spSiteUrl')",
+                      "table": "@parameters('documentRegistryList')",
+                      "$filter": "ID gt @{variables('Cursor')} and DueDate lt datetime'@{variables('DueCutoffUtc')}' and Status ne 'Approved' and Status ne 'Submitted'",
+                      "$orderby": "ID asc",
+                      "$top": "@parameters('registryPageSize')"
+                    },
+                    "authentication": "@parameters('$authentication')"
+                  }
+                },
+                "Increment_pages_read": {
+                  "type": "IncrementVariable",
+                  "runAfter": { "Get_pending_documents_page": ["Succeeded"] },
+                  "inputs": { "name": "PagesRead", "value": 1 }
+                },
+                "Set_more_pages": {
+                  "type": "SetVariable",
+                  "description": "A full page means there may be another one. Also stops when the page limit is reached, which is recorded as truncation below.",
+                  "runAfter": { "Increment_pages_read": ["Succeeded"] },
+                  "inputs": {
+                    "name": "MorePages",
+                    "value": "@and(equals(length(outputs('Get_pending_documents_page')?['body/value']), parameters('registryPageSize')), less(variables('PagesRead'), parameters('maxRegistryPages')))"
+                  }
+                },
+                "Condition_page_limit_reached": {
+                  "type": "If",
+                  "description": "FAIL LOUDLY. Hitting the page limit while a full page was still coming back means the reminder set is incomplete; that is recorded and the run is failed at the end rather than reporting a green run over a partial set.",
+                  "runAfter": { "Set_more_pages": ["Succeeded"] },
+                  "expression": {
+                    "and": [
+                      { "equals": ["@greaterOrEquals(variables('PagesRead'), parameters('maxRegistryPages'))", true] },
+                      { "equals": ["@length(outputs('Get_pending_documents_page')?['body/value'])", "@parameters('registryPageSize')"] }
+                    ]
+                  },
+                  "actions": {
+                    "Set_truncated": {
+                      "type": "SetVariable",
+                      "runAfter": {},
+                      "inputs": { "name": "Truncated", "value": true }
+                    },
+                    "Append_truncation_failure": {
+                      "type": "AppendToArrayVariable",
+                      "runAfter": { "Set_truncated": ["Succeeded"] },
+                      "inputs": {
+                        "name": "FailureLog",
+                        "value": {
+                          "stage": "Until_all_registry_pages_read",
+                          "reason": "The registry paging loop reached maxRegistryPages with a full page still coming back. The reminder set for this run is INCOMPLETE: documents beyond the cursor were not evaluated and their owners were not reminded.",
+                          "pagesRead": "@variables('PagesRead')",
+                          "cursor": "@variables('Cursor')"
+                        }
+                      }
+                    }
+                  },
+                  "else": { "actions": {} }
+                },
+                "Apply_to_each_document": {
+                  "type": "Foreach",
+                  "description": "Sequential (repetitions 1) because it appends to the PendingItems array variable; concurrent appends to a variable are not safe.",
+                  "runAfter": { "Condition_page_limit_reached": ["Succeeded"] },
+                  "foreach": "@outputs('Get_pending_documents_page')?['body/value']",
+                  "runtimeConfiguration": { "concurrency": { "repetitions": 1 } },
+                  "actions": {
+                    "Compute_overdue_hours": {
+                      "type": "Compose",
+                      "description": "Whole hours between the start of today's local calendar date and the item's DueDate. Due today evaluates to 0, which is tier 1 per contract escalation.tiers[0].overdueHoursAtLeast. 36000000000 ticks = 1 hour.",
+                      "runAfter": {},
+                      "inputs": "@max(0, div(sub(ticks(variables('TodayLocalDateUtc')), ticks(coalesce(items('Apply_to_each_document')?['DueDate'], variables('TodayLocalDateUtc')))), 36000000000))"
+                    },
+                    "Compute_escalation_tier": {
+                      "type": "Compose",
+                      "description": "Contract escalation.tiers thresholds: level 1 at >= 0h, level 2 at >= 48h, level 3 at >= 168h.",
+                      "runAfter": { "Compute_overdue_hours": ["Succeeded"] },
+                      "inputs": "@if(greaterOrEquals(outputs('Compute_overdue_hours'), 168), 3, if(greaterOrEquals(outputs('Compute_overdue_hours'), 48), 2, 1))"
+                    },
+                    "Compute_document_name": {
+                      "type": "Compose",
+                      "runAfter": { "Compute_escalation_tier": ["Succeeded"] },
+                      "inputs": "@string(coalesce(items('Apply_to_each_document')?['DocumentName'], ''))"
+                    },
+                    "Compute_document_name_markdown": {
+                      "type": "Compose",
+                      "description": "Teams renders Adaptive Card TextBlock.text as MARKDOWN (security M7), so a DocumentName any Associate can type is escaped before it reaches a card the Regulatory Director trusts. Backslash is escaped first so it cannot cancel the escapes that follow.",
+                      "runAfter": { "Compute_document_name": ["Succeeded"] },
+                      "inputs": "@replace(replace(replace(replace(replace(replace(outputs('Compute_document_name'), '\\', '\\\\'), '*', '\\*'), '_', '\\_'), '[', '\\['), ']', '\\]'), '`', '\\`')"
+                    },
+                    "Compute_document_name_html": {
+                      "type": "Compose",
+                      "description": "Security H1: DocumentName was spliced raw into the tier 3 HTML email, letting any Associate phish the Regulatory Director and the owner's manager from the trusted internal sender.",
+                      "runAfter": { "Compute_document_name_markdown": ["Succeeded"] },
+                      "inputs": "@replace(replace(replace(replace(replace(outputs('Compute_document_name'), '&', '&amp;'), '<', '&lt;'), '>', '&gt;'), '\"', '&quot;'), '''', '&#39;')"
+                    },
+                    "Compute_document_id_markdown": {
+                      "type": "Compose",
+                      "description": "DocumentID is generated by the app, but it is a stored string in a list any Associate can write to, so it is escaped on the same terms as the name.",
+                      "runAfter": { "Compute_document_name_html": ["Succeeded"] },
+                      "inputs": "@replace(replace(replace(replace(replace(replace(string(coalesce(items('Apply_to_each_document')?['DocumentID'], '')), '\\', '\\\\'), '*', '\\*'), '_', '\\_'), '[', '\\['), ']', '\\]'), '`', '\\`')"
+                    },
+                    "Compute_document_id_html": {
+                      "type": "Compose",
+                      "runAfter": { "Compute_document_id_markdown": ["Succeeded"] },
+                      "inputs": "@replace(replace(replace(replace(replace(string(coalesce(items('Apply_to_each_document')?['DocumentID'], '')), '&', '&amp;'), '<', '&lt;'), '>', '&gt;'), '\"', '&quot;'), '''', '&#39;')"
+                    },
+                    "Compute_section_markdown": {
+                      "type": "Compose",
+                      "runAfter": { "Compute_document_id_html": ["Succeeded"] },
+                      "inputs": "@replace(replace(replace(replace(replace(replace(string(coalesce(items('Apply_to_each_document')?['Section'], '')), '\\', '\\\\'), '*', '\\*'), '_', '\\_'), '[', '\\['), ']', '\\]'), '`', '\\`')"
+                    },
+                    "Compute_owner_name_markdown": {
+                      "type": "Compose",
+                      "runAfter": { "Compute_section_markdown": ["Succeeded"] },
+                      "inputs": "@replace(replace(replace(replace(replace(replace(string(coalesce(items('Apply_to_each_document')?['Owner']?['DisplayName'], 'colleague')), '\\', '\\\\'), '*', '\\*'), '_', '\\_'), '[', '\\['), ']', '\\]'), '`', '\\`')"
+                    },
+                    "Compute_document_link": {
+                      "type": "Compose",
+                      "description": "LINK ALLOWLIST (security M7). A card's selectAction and an email's href are only ever pointed at the ReguFlow SharePoint site; a SharePointDocumentLink that points anywhere else degrades to the registry app URL rather than being handed to the reader as a trusted link.",
+                      "runAfter": { "Compute_owner_name_markdown": ["Succeeded"] },
+                      "inputs": "@if(startsWith(toLower(string(coalesce(items('Apply_to_each_document')?['SharePointDocumentLink']?['Url'], ''))), toLower(concat(parameters('spSiteUrl'), '/'))), string(items('Apply_to_each_document')?['SharePointDocumentLink']?['Url']), parameters('registryAppUrl'))"
+                    },
+                    "Append_pending_item": {
+                      "type": "AppendToArrayVariable",
+                      "runAfter": { "Compute_document_link": ["Succeeded"] },
+                      "inputs": {
+                        "name": "PendingItems",
+                        "value": {
+                          "itemId": "@items('Apply_to_each_document')?['ID']",
+                          "documentId": "@coalesce(items('Apply_to_each_document')?['DocumentID'], '')",
+                          "documentIdHtml": "@outputs('Compute_document_id_html')",
+                          "documentIdMarkdown": "@outputs('Compute_document_id_markdown')",
+                          "documentName": "@outputs('Compute_document_name')",
+                          "documentNameMarkdown": "@outputs('Compute_document_name_markdown')",
+                          "documentNameHtml": "@outputs('Compute_document_name_html')",
+                          "module": "@coalesce(items('Apply_to_each_document')?['eCTDModule']?['Value'], '')",
+                          "section": "@coalesce(items('Apply_to_each_document')?['Section'], '')",
+                          "sectionMarkdown": "@outputs('Compute_section_markdown')",
+                          "status": "@coalesce(items('Apply_to_each_document')?['Status']?['Value'], '')",
+                          "dueDate": "@formatDateTime(coalesce(items('Apply_to_each_document')?['DueDate'], variables('TodayLocalDateUtc')), 'yyyy-MM-dd')",
+                          "documentLink": "@outputs('Compute_document_link')",
+                          "ownerEmail": "@toLower(coalesce(items('Apply_to_each_document')?['Owner']?['Email'], items('Apply_to_each_document')?['OwnerEmailText'], ''))",
+                          "ownerName": "@coalesce(items('Apply_to_each_document')?['Owner']?['DisplayName'], 'colleague')",
+                          "ownerNameMarkdown": "@outputs('Compute_owner_name_markdown')",
+                          "overdueHours": "@outputs('Compute_overdue_hours')",
+                          "storedEscalationLevel": "@int(coalesce(items('Apply_to_each_document')?['EscalationLevel'], 0))",
+                          "computedTier": "@outputs('Compute_escalation_tier')"
+                        }
+                      }
+                    }
+                  }
+                },
+                "Set_cursor": {
+                  "type": "SetVariable",
+                  "description": "The page is ordered by ID ascending, so the last row carries the highest ID read. An empty page leaves the cursor alone and MorePages is already false.",
+                  "runAfter": { "Apply_to_each_document": ["Succeeded"] },
+                  "inputs": {
+                    "name": "Cursor",
+                    "value": "@if(empty(outputs('Get_pending_documents_page')?['body/value']), variables('Cursor'), int(last(outputs('Get_pending_documents_page')?['body/value'])?['ID']))"
+                  }
+                }
+              }
+            },
+            "Filter_actionable_items": {
+              "type": "Query",
+              "description": "THE idempotency gate. Only items whose newly computed tier strictly exceeds the tier already recorded in EscalationLevel are actionable. Re-running the flow on the same day yields an empty set and therefore sends nothing.",
+              "runAfter": { "Until_all_registry_pages_read": ["Succeeded"] },
+              "inputs": {
+                "from": "@variables('PendingItems')",
+                "where": "@and(greater(item()?['computedTier'], item()?['storedEscalationLevel']), not(empty(item()?['ownerEmail'])))"
+              }
+            },
+            "Select_owner_emails": {
+              "type": "Select",
+              "runAfter": { "Filter_actionable_items": ["Succeeded"] },
+              "inputs": {
+                "from": "@body('Filter_actionable_items')",
+                "select": "@item()?['ownerEmail']"
+              }
+            },
+            "Compose_unique_owner_emails": {
+              "type": "Compose",
+              "description": "union() of an array with itself is the standard Power Automate de-duplication idiom. This is what makes the flow send ONE card per owner instead of one per document.",
+              "runAfter": { "Select_owner_emails": ["Succeeded"] },
+              "inputs": "@union(body('Select_owner_emails'), body('Select_owner_emails'))"
+            },
+            "Apply_to_each_owner": {
+              "type": "Foreach",
+              "description": "repetitions 1 is mandatory: this loop writes EscalationLevel back to the registry and sets the ManagerEmail variable. Concurrent repetitions would race on both.",
+              "runAfter": { "Compose_unique_owner_emails": ["Succeeded"] },
+              "foreach": "@outputs('Compose_unique_owner_emails')",
+              "runtimeConfiguration": { "concurrency": { "repetitions": 1 } },
+              "actions": {
+                "Try_owner": {
+                  "type": "Scope",
+                  "description": "Per-owner isolation: one owner whose Teams chat cannot be resolved must not abort the notifications for everyone else.",
+                  "runAfter": {},
+                  "actions": {
+                    "Reset_owner_notify_failed": {
+                      "type": "SetVariable",
+                      "runAfter": {},
+                      "inputs": { "name": "OwnerNotifyFailed", "value": false }
+                    },
+                    "Filter_items_for_owner": {
+                      "type": "Query",
+                      "runAfter": { "Reset_owner_notify_failed": ["Succeeded"] },
+                      "inputs": {
+                        "from": "@body('Filter_actionable_items')",
+                        "where": "@equals(item()?['ownerEmail'], items('Apply_to_each_owner'))"
+                      }
+                    },
+                    "Select_owner_tiers": {
+                      "type": "Select",
+                      "runAfter": { "Filter_items_for_owner": ["Succeeded"] },
+                      "inputs": {
+                        "from": "@body('Filter_items_for_owner')",
+                        "select": "@item()?['computedTier']"
+                      }
+                    },
+                    "Compose_owner_max_tier": {
+                      "type": "Compose",
+                      "runAfter": { "Select_owner_tiers": ["Succeeded"] },
+                      "inputs": "@max(body('Select_owner_tiers'))"
+                    },
+                    "Select_owner_overdue_hours": {
+                      "type": "Select",
+                      "runAfter": { "Compose_owner_max_tier": ["Succeeded"] },
+                      "inputs": {
+                        "from": "@body('Filter_items_for_owner')",
+                        "select": "@item()?['overdueHours']"
+                      }
+                    },
+                    "Compose_owner_max_overdue_hours": {
+                      "type": "Compose",
+                      "runAfter": { "Select_owner_overdue_hours": ["Succeeded"] },
+                      "inputs": "@max(body('Select_owner_overdue_hours'))"
+                    },
+                    "Select_reminder_card_rows": {
+                      "type": "Select",
+                      "description": "Projects each pending document into one Adaptive Card ColumnSet. The resulting array is spliced into the card body as a Container.items value, which keeps the card valid regardless of how many documents an owner has.",
+                      "runAfter": { "Compose_owner_max_overdue_hours": ["Succeeded"] },
+                      "inputs": {
+                        "from": "@body('Filter_items_for_owner')",
+                        "select": {
+                          "type": "ColumnSet",
+                          "separator": true,
+                          "selectAction": {
+                            "type": "Action.OpenUrl",
+                            "url": "@{item()?['documentLink']}"
+                          },
+                          "columns": [
+                            {
+                              "type": "Column",
+                              "width": "stretch",
+                              "items": [
+                                {
+                                  "type": "TextBlock",
+                                  "text": "**@{item()?['documentIdMarkdown']}** - @{item()?['documentNameMarkdown']}",
+                                  "wrap": true
+                                },
+                                {
+                                  "type": "TextBlock",
+                                  "text": "@{item()?['module']} - @{if(empty(item()?['section']), 'no section', item()?['sectionMarkdown'])} - due @{item()?['dueDate']} - status @{item()?['status']}",
+                                  "isSubtle": true,
+                                  "spacing": "None",
+                                  "wrap": true
+                                }
+                              ]
+                            },
+                            {
+                              "type": "Column",
+                              "width": "auto",
+                              "items": [
+                                {
+                                  "type": "TextBlock",
+                                  "text": "@{if(equals(item()?['overdueHours'], 0), 'due today', concat(string(item()?['overdueHours']), 'h overdue'))}",
+                                  "weight": "Bolder",
+                                  "color": "@{if(greaterOrEquals(item()?['computedTier'], 3), 'Attention', if(greaterOrEquals(item()?['computedTier'], 2), 'Warning', 'Default'))}",
+                                  "horizontalAlignment": "Right",
+                                  "wrap": true
+                                },
+                                {
+                                  "type": "TextBlock",
+                                  "text": "Tier @{item()?['computedTier']}",
+                                  "isSubtle": true,
+                                  "spacing": "None",
+                                  "horizontalAlignment": "Right",
+                                  "wrap": true
+                                }
+                              ]
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    "Compose_owner_reminder_card": {
+                      "type": "Compose",
+                      "description": "Mirrors adaptive-cards/reminder-card.json. Adaptive Card schema 1.4, the highest version Teams renders reliably.",
+                      "runAfter": { "Select_reminder_card_rows": ["Succeeded"] },
+                      "inputs": {
+                        "type": "AdaptiveCard",
+                        "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                        "version": "1.4",
+                        "speak": "You have ReguFlow documents that are due or overdue.",
+                        "body": [
+                          {
+                            "type": "Container",
+                            "style": "@{if(greaterOrEquals(outputs('Compose_owner_max_tier'), 2), 'attention', 'emphasis')}",
+                            "bleed": true,
+                            "items": [
+                              {
+                                "type": "TextBlock",
+                                "text": "ReguFlow - documents needing your attention",
+                                "weight": "Bolder",
+                                "size": "Medium",
+                                "wrap": true
+                              },
+                              {
+                                "type": "TextBlock",
+                                "text": "Daily submission readiness reminder",
+                                "isSubtle": true,
+                                "spacing": "None",
+                                "wrap": true
+                              }
+                            ]
+                          },
+                          {
+                            "type": "TextBlock",
+                            "text": "Hello @{first(body('Filter_items_for_owner'))?['ownerNameMarkdown']},",
+                            "wrap": true,
+                            "spacing": "Medium"
+                          },
+                          {
+                            "type": "FactSet",
+                            "facts": [
+                              { "title": "Documents", "value": "@{length(body('Filter_items_for_owner'))}" },
+                              { "title": "Highest escalation tier", "value": "@{outputs('Compose_owner_max_tier')} - @{if(equals(outputs('Compose_owner_max_tier'), 3), 'ManagerEscalation', if(equals(outputs('Compose_owner_max_tier'), 2), 'DirectorEscalation', 'OwnerReminder'))}" },
+                              { "title": "Most overdue", "value": "@{outputs('Compose_owner_max_overdue_hours')} hours" },
+                              { "title": "Reminder date", "value": "@{formatDateTime(convertFromUtc(utcNow(), parameters('flowTimeZone')), 'yyyy-MM-dd')} (America/New_York)" }
+                            ]
+                          },
+                          {
+                            "type": "TextBlock",
+                            "text": "Your documents",
+                            "weight": "Bolder",
+                            "spacing": "Medium",
+                            "wrap": true
+                          },
+                          {
+                            "type": "Container",
+                            "items": "@body('Select_reminder_card_rows')"
+                          },
+                          {
+                            "type": "TextBlock",
+                            "text": "Tier 1 is an owner reminder, tier 2 also notifies the Regulatory Director and the Regulatory Affairs channel, tier 3 also emails your manager. You will not be reminded again at the same tier.",
+                            "isSubtle": true,
+                            "wrap": true,
+                            "size": "Small",
+                            "spacing": "Medium"
+                          }
+                        ],
+                        "actions": [
+                          {
+                            "type": "Action.OpenUrl",
+                            "title": "Open ReguFlow registry",
+                            "url": "@{parameters('registryAppUrl')}"
+                          }
+                        ]
+                      }
+                    },
+                    "Post_reminder_card_to_owner": {
+                      "type": "OpenApiConnection",
+                      "description": "One card per owner listing every one of their pending documents (contract escalation.tiers[0].channels teamsAdaptiveCard).",
+                      "runAfter": { "Compose_owner_reminder_card": ["Succeeded"] },
+                      "inputs": {
+                        "host": {
+                          "apiId": "/providers/Microsoft.PowerApps/apis/shared_teams",
+                          "connectionName": "shared_teams",
+                          "operationId": "PostCardToConversation"
+                        },
+                        "parameters": {
+                          "poster": "Flow bot",
+                          "location": "Chat with Flow bot",
+                          "body": {
+                            "recipient": "@items('Apply_to_each_owner')",
+                            "messageBody": "@{string(outputs('Compose_owner_reminder_card'))}"
+                          }
+                        },
+                        "authentication": "@parameters('$authentication')"
+                      }
+                    },
+                    "Record_owner_card_outcome": {
+                      "type": "If",
+                      "description": "RUNTIME R-H2. The escalation must NOT be chained behind reaching the owner: the escalation exists precisely because the owner is unresponsive, and an owner who has left the company or has no Teams licence used to suppress the director DM, the channel post and the manager email as well. The failure is recorded here instead, so it is reported to IT and blocks the EscalationLevel write-back, while the tiers above still fire.",
+                      "runAfter": { "Post_reminder_card_to_owner": ["Succeeded", "Failed", "Skipped", "TimedOut"] },
+                      "expression": {
+                        "and": [{ "not": { "equals": ["@actions('Post_reminder_card_to_owner')?['status']", "Succeeded"] } }]
+                      },
+                      "actions": {
+                        "Set_owner_notify_failed": {
+                          "type": "SetVariable",
+                          "runAfter": {},
+                          "inputs": { "name": "OwnerNotifyFailed", "value": true }
+                        },
+                        "Append_owner_card_failure": {
+                          "type": "AppendToArrayVariable",
+                          "runAfter": { "Set_owner_notify_failed": ["Succeeded"] },
+                          "inputs": {
+                            "name": "FailureLog",
+                            "value": {
+                              "stage": "Post_reminder_card_to_owner",
+                              "owner": "@items('Apply_to_each_owner')",
+                              "status": "@actions('Post_reminder_card_to_owner')?['status']",
+                              "impact": "The owner was not reminded. Higher tiers were still notified. EscalationLevel is not advanced for this owner, so the next run retries.",
+                              "detail": "@actions('Post_reminder_card_to_owner')?['outputs']"
+                            }
+                          }
+                        }
+                      },
+                      "else": { "actions": {} }
+                    },
+                    "Condition_tier_2_or_higher": {
+                      "type": "If",
+                      "description": "Contract escalation.tiers[1] DirectorEscalation: channels teamsAdaptiveCard + teamsChannelPost, recipients owner + regulatoryDirector. Runs whatever happened to the owner's card.",
+                      "runAfter": { "Record_owner_card_outcome": ["Succeeded", "Failed", "Skipped", "TimedOut"] },
+                      "expression": {
+                        "and": [{ "greaterOrEquals": ["@outputs('Compose_owner_max_tier')", 2] }]
+                      },
+                      "actions": {
+                        "Filter_tier_2_items": {
+                          "type": "Query",
+                          "runAfter": {},
+                          "inputs": {
+                            "from": "@body('Filter_items_for_owner')",
+                            "where": "@greaterOrEquals(item()?['computedTier'], 2)"
+                          }
+                        },
+                        "Select_escalation_card_rows": {
+                          "type": "Select",
+                          "runAfter": { "Filter_tier_2_items": ["Succeeded"] },
+                          "inputs": {
+                            "from": "@body('Filter_tier_2_items')",
+                            "select": {
+                              "type": "ColumnSet",
+                              "separator": true,
+                              "selectAction": {
+                                "type": "Action.OpenUrl",
+                                "url": "@{item()?['documentLink']}"
+                              },
+                              "columns": [
+                                {
+                                  "type": "Column",
+                                  "width": "stretch",
+                                  "items": [
+                                    {
+                                      "type": "TextBlock",
+                                      "text": "**@{item()?['documentIdMarkdown']}** - @{item()?['documentNameMarkdown']}",
+                                      "wrap": true
+                                    },
+                                    {
+                                      "type": "TextBlock",
+                                      "text": "@{item()?['module']} - owner @{item()?['ownerNameMarkdown']} - due @{item()?['dueDate']}",
+                                      "isSubtle": true,
+                                      "spacing": "None",
+                                      "wrap": true
+                                    }
+                                  ]
+                                },
+                                {
+                                  "type": "Column",
+                                  "width": "auto",
+                                  "items": [
+                                    {
+                                      "type": "TextBlock",
+                                      "text": "@{item()?['overdueHours']}h overdue",
+                                      "weight": "Bolder",
+                                      "color": "Attention",
+                                      "horizontalAlignment": "Right",
+                                      "wrap": true
+                                    },
+                                    {
+                                      "type": "TextBlock",
+                                      "text": "Tier @{item()?['computedTier']}",
+                                      "isSubtle": true,
+                                      "spacing": "None",
+                                      "horizontalAlignment": "Right",
+                                      "wrap": true
+                                    }
+                                  ]
+                                }
+                              ]
+                            }
+                          }
+                        },
+                        "Compose_escalation_card": {
+                          "type": "Compose",
+                          "description": "Mirrors adaptive-cards/escalation-card.json.",
+                          "runAfter": { "Select_escalation_card_rows": ["Succeeded"] },
+                          "inputs": {
+                            "type": "AdaptiveCard",
+                            "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                            "version": "1.4",
+                            "speak": "A ReguFlow document has breached its escalation threshold.",
+                            "body": [
+                              {
+                                "type": "Container",
+                                "style": "attention",
+                                "bleed": true,
+                                "items": [
+                                  {
+                                    "type": "TextBlock",
+                                    "text": "Escalation - tier @{outputs('Compose_owner_max_tier')}",
+                                    "weight": "Bolder",
+                                    "size": "Medium",
+                                    "wrap": true
+                                  },
+                                  {
+                                    "type": "TextBlock",
+                                    "text": "Overdue regulatory submission documents",
+                                    "isSubtle": true,
+                                    "spacing": "None",
+                                    "wrap": true
+                                  }
+                                ]
+                              },
+                              {
+                                "type": "FactSet",
+                                "spacing": "Medium",
+                                "facts": [
+                                  { "title": "Owner", "value": "@{items('Apply_to_each_owner')}" },
+                                  { "title": "Documents at tier 2 or above", "value": "@{length(body('Filter_tier_2_items'))}" },
+                                  { "title": "Most overdue", "value": "@{outputs('Compose_owner_max_overdue_hours')} hours" },
+                                  { "title": "Raised at", "value": "@{utcNow()}" }
+                                ]
+                              },
+                              {
+                                "type": "Container",
+                                "items": "@body('Select_escalation_card_rows')"
+                              },
+                              {
+                                "type": "TextBlock",
+                                "text": "Tier 2 is reached at 48 hours overdue and notifies the Regulatory Director and this channel. Tier 3 is reached at 168 hours and additionally emails the owner's manager.",
+                                "wrap": true,
+                                "isSubtle": true,
+                                "size": "Small",
+                                "spacing": "Medium"
+                              }
+                            ],
+                            "actions": [
+                              {
+                                "type": "Action.OpenUrl",
+                                "title": "Open ReguFlow registry",
+                                "url": "@{parameters('registryAppUrl')}"
+                              }
+                            ]
+                          }
+                        },
+                        "Post_escalation_card_to_channel": {
+                          "type": "OpenApiConnection",
+                          "runAfter": { "Compose_escalation_card": ["Succeeded"] },
+                          "inputs": {
+                            "host": {
+                              "apiId": "/providers/Microsoft.PowerApps/apis/shared_teams",
+                              "connectionName": "shared_teams",
+                              "operationId": "PostCardToConversation"
+                            },
+                            "parameters": {
+                              "poster": "Flow bot",
+                              "location": "Channel",
+                              "body": {
+                                "recipient": {
+                                  "groupId": "@parameters('regulatoryTeamGroupId')",
+                                  "channelId": "@parameters('regulatoryChannelId')"
+                                },
+                                "messageBody": "@{string(outputs('Compose_escalation_card'))}"
+                              }
+                            },
+                            "authentication": "@parameters('$authentication')"
+                          }
+                        },
+                        "Record_channel_post_outcome": {
+                          "type": "If",
+                          "runAfter": { "Post_escalation_card_to_channel": ["Succeeded", "Failed", "Skipped", "TimedOut"] },
+                          "expression": {
+                            "and": [{ "not": { "equals": ["@actions('Post_escalation_card_to_channel')?['status']", "Succeeded"] } }]
+                          },
+                          "actions": {
+                            "Set_channel_notify_failed": {
+                              "type": "SetVariable",
+                              "runAfter": {},
+                              "inputs": { "name": "OwnerNotifyFailed", "value": true }
+                            },
+                            "Append_channel_post_failure": {
+                              "type": "AppendToArrayVariable",
+                              "runAfter": { "Set_channel_notify_failed": ["Succeeded"] },
+                              "inputs": {
+                                "name": "FailureLog",
+                                "value": {
+                                  "stage": "Post_escalation_card_to_channel",
+                                  "owner": "@items('Apply_to_each_owner')",
+                                  "status": "@actions('Post_escalation_card_to_channel')?['status']",
+                                  "impact": "The Regulatory Affairs channel was not posted to. The Regulatory Director is still notified directly below.",
+                                  "detail": "@actions('Post_escalation_card_to_channel')?['outputs']"
+                                }
+                              }
+                            }
+                          },
+                          "else": { "actions": {} }
+                        },
+                        "Post_escalation_card_to_director": {
+                          "type": "OpenApiConnection",
+                          "description": "Decoupled from the channel post (runtime R-H2). The director is the escalation target; a Teams channel that cannot be posted to must not silence them.",
+                          "runAfter": { "Record_channel_post_outcome": ["Succeeded", "Failed", "Skipped", "TimedOut"] },
+                          "inputs": {
+                            "host": {
+                              "apiId": "/providers/Microsoft.PowerApps/apis/shared_teams",
+                              "connectionName": "shared_teams",
+                              "operationId": "PostCardToConversation"
+                            },
+                            "parameters": {
+                              "poster": "Flow bot",
+                              "location": "Chat with Flow bot",
+                              "body": {
+                                "recipient": "@parameters('regulatoryDirectorEmail')",
+                                "messageBody": "@{string(outputs('Compose_escalation_card'))}"
+                              }
+                            },
+                            "authentication": "@parameters('$authentication')"
+                          }
+                        }
+                      },
+                      "else": { "actions": {} }
+                    },
+                    "Condition_tier_3": {
+                      "type": "If",
+                      "description": "Contract escalation.tiers[2] ManagerEscalation: recipients owner + ownerManager + regulatoryDirector, channels teamsAdaptiveCard + email. Runs whatever happened at tier 2 (runtime R-H2): the manager email is the last resort and must not be suppressed because a Teams post failed.",
+                      "runAfter": { "Condition_tier_2_or_higher": ["Succeeded", "Failed", "Skipped", "TimedOut"] },
+                      "expression": {
+                        "and": [{ "greaterOrEquals": ["@outputs('Compose_owner_max_tier')", 3] }]
+                      },
+                      "actions": {
+                        "Reset_manager_email": {
+                          "type": "SetVariable",
+                          "runAfter": {},
+                          "inputs": { "name": "ManagerEmail", "value": "" }
+                        },
+                        "Try_get_manager": {
+                          "type": "Scope",
+                          "description": "Office 365 Users Manager (V2) returns HTTP 404 when the user has no manager attribute in Entra ID. Isolating it in a Scope means that 404 is handled by the sibling Catch scope instead of failing the run.",
+                          "runAfter": { "Reset_manager_email": ["Succeeded"] },
+                          "actions": {
+                            "Get_manager_V2": {
+                              "type": "OpenApiConnection",
+                              "runAfter": {},
+                              "inputs": {
+                                "host": {
+                                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_office365users",
+                                  "connectionName": "shared_office365users",
+                                  "operationId": "Manager_V2"
+                                },
+                                "parameters": { "userId": "@items('Apply_to_each_owner')" },
+                                "authentication": "@parameters('$authentication')"
+                              }
+                            },
+                            "Set_manager_email": {
+                              "type": "SetVariable",
+                              "runAfter": { "Get_manager_V2": ["Succeeded"] },
+                              "inputs": {
+                                "name": "ManagerEmail",
+                                "value": "@coalesce(body('Get_manager_V2')?['mail'], body('Get_manager_V2')?['userPrincipalName'], '')"
+                              }
+                            }
+                          }
+                        },
+                        "Catch_get_manager": {
+                          "type": "Scope",
+                          "description": "Runs only when the manager lookup failed or timed out. ManagerEmail stays empty and the escalation falls back to the owner plus the Regulatory Director alone.",
+                          "runAfter": { "Try_get_manager": ["Failed", "TimedOut"] },
+                          "actions": {
+                            "Compose_manager_lookup_failure": {
+                              "type": "Compose",
+                              "runAfter": {},
+                              "inputs": {
+                                "stage": "Manager_V2",
+                                "owner": "@items('Apply_to_each_owner')",
+                                "reason": "No manager set in Entra ID, or the directory lookup failed. Escalation continues to the Regulatory Director only.",
+                                "detail": "@result('Try_get_manager')"
+                              }
+                            },
+                            "Append_manager_lookup_failure": {
+                              "type": "AppendToArrayVariable",
+                              "runAfter": { "Compose_manager_lookup_failure": ["Succeeded"] },
+                              "inputs": {
+                                "name": "FailureLog",
+                                "value": "@outputs('Compose_manager_lookup_failure')"
+                              }
+                            }
+                          }
+                        },
+                        "Filter_tier_3_items": {
+                          "type": "Query",
+                          "description": "Join point for both the success and the 404 path of the manager lookup.",
+                          "runAfter": { "Catch_get_manager": ["Succeeded", "Skipped"] },
+                          "inputs": {
+                            "from": "@body('Filter_items_for_owner')",
+                            "where": "@greaterOrEquals(item()?['computedTier'], 3)"
+                          }
+                        },
+                        "Select_tier_3_email_rows": {
+                          "type": "Select",
+                          "runAfter": { "Filter_tier_3_items": ["Succeeded"] },
+                          "inputs": {
+                            "from": "@body('Filter_tier_3_items')",
+                            "select": "<li><strong>@{item()?['documentIdHtml']}</strong> - @{item()?['documentNameHtml']} (@{item()?['module']}), due @{item()?['dueDate']}, @{item()?['overdueHours']} hours overdue, status @{item()?['status']}</li>"
+                          }
+                        },
+                        "Compose_tier_3_email_recipients": {
+                          "type": "Compose",
+                          "runAfter": { "Select_tier_3_email_rows": ["Succeeded"] },
+                          "inputs": "@if(empty(variables('ManagerEmail')), concat(items('Apply_to_each_owner'), ';', parameters('regulatoryDirectorEmail')), concat(items('Apply_to_each_owner'), ';', variables('ManagerEmail'), ';', parameters('regulatoryDirectorEmail')))"
+                        },
+                        "Send_tier_3_escalation_email": {
+                          "type": "OpenApiConnection",
+                          "runAfter": { "Compose_tier_3_email_recipients": ["Succeeded"] },
+                          "inputs": {
+                            "host": {
+                              "apiId": "/providers/Microsoft.PowerApps/apis/shared_office365",
+                              "connectionName": "shared_office365",
+                              "operationId": "SendEmailV2"
+                            },
+                            "parameters": {
+                              "emailMessage/To": "@{outputs('Compose_tier_3_email_recipients')}",
+                              "emailMessage/Subject": "ReguFlow tier 3 escalation: @{length(body('Filter_tier_3_items'))} document(s) more than 7 days overdue",
+                              "emailMessage/Body": "<html><body style=\"font-family:Segoe UI,Arial,sans-serif\"><p>The following regulatory submission documents owned by <strong>@{items('Apply_to_each_owner')}</strong> are more than 168 hours (7 days) past their due date and have reached escalation tier 3.</p><ul>@{join(body('Select_tier_3_email_rows'), '')}</ul><p>@{if(empty(variables('ManagerEmail')), 'No manager is recorded for this owner in Entra ID, so this notice was sent to the owner and the Regulatory Director only.', concat('The owner manager on record is ', variables('ManagerEmail'), '.'))}</p><p><a href=\"@{parameters('registryAppUrl')}\">Open the ReguFlow registry</a></p><p style=\"color:#666;font-size:12px\">Sent by the ReguFlow Daily Reminder flow. Escalation tiers are defined in contracts/reguflow.contract.json (escalation.tiers).</p></body></html>",
+                              "emailMessage/Importance": "High"
+                            },
+                            "authentication": "@parameters('$authentication')"
+                          }
+                        },
+                        "Record_tier_3_email_outcome": {
+                          "type": "If",
+                          "runAfter": { "Send_tier_3_escalation_email": ["Succeeded", "Failed", "Skipped", "TimedOut"] },
+                          "expression": {
+                            "and": [{ "not": { "equals": ["@actions('Send_tier_3_escalation_email')?['status']", "Succeeded"] } }]
+                          },
+                          "actions": {
+                            "Set_tier_3_notify_failed": {
+                              "type": "SetVariable",
+                              "runAfter": {},
+                              "inputs": { "name": "OwnerNotifyFailed", "value": true }
+                            },
+                            "Append_tier_3_email_failure": {
+                              "type": "AppendToArrayVariable",
+                              "runAfter": { "Set_tier_3_notify_failed": ["Succeeded"] },
+                              "inputs": {
+                                "name": "FailureLog",
+                                "value": {
+                                  "stage": "Send_tier_3_escalation_email",
+                                  "owner": "@items('Apply_to_each_owner')",
+                                  "status": "@actions('Send_tier_3_escalation_email')?['status']",
+                                  "impact": "The tier 3 manager escalation email was not delivered. EscalationLevel is not advanced, so the next run retries it.",
+                                  "detail": "@actions('Send_tier_3_escalation_email')?['outputs']"
+                                }
+                              }
+                            }
+                          },
+                          "else": { "actions": {} }
+                        }
+                      },
+                      "else": { "actions": {} }
+                    },
+                    "Condition_stamp_escalation_state": {
+                      "type": "If",
+                      "description": "Write-back half of the idempotency contract, gated on every notification for this owner having been delivered. If any of them failed, EscalationLevel is deliberately left where it was so tomorrow's run retries; the failure is already in the FailureLog and is emailed to IT below. Runs whatever the tier conditions returned, because those conditions no longer fail the owner's whole branch.",
+                      "runAfter": { "Condition_tier_3": ["Succeeded", "Failed", "Skipped", "TimedOut"] },
+                      "expression": {
+                        "and": [{ "equals": ["@variables('OwnerNotifyFailed')", false] }]
+                      },
+                      "actions": {
+                        "Apply_to_each_item_to_stamp": {
+                          "type": "Foreach",
+                          "description": "Sequential to avoid write races on the registry.",
+                          "runAfter": {},
+                          "foreach": "@body('Filter_items_for_owner')",
+                          "runtimeConfiguration": { "concurrency": { "repetitions": 1 } },
+                          "actions": {
+                            "Try_stamp_escalation_state": {
+                              "type": "Scope",
+                              "runAfter": {},
+                              "actions": {
+                                "Update_escalation_state": {
+                                  "type": "OpenApiConnection",
+                                  "description": "Contract DocumentRegistry.EscalationLevel and .LastReminderSent. This PATCH is a service account write; AuditLogger deliberately still audits it, while DocumentApproval and ModuleCompletion ignore service account writes via their trigger conditions. RETRY (runtime R-H2, second half): a notification that was delivered while this write failed used to re-send every single morning for ever, because nothing recorded that the tier had been reached. The connector-level retry policy handles the throttling and 5xx cases that cause it, and a final failure is escalated to IT rather than silently repeating.",
+                                  "runAfter": {},
+                                  "inputs": {
+                                    "host": {
+                                      "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+                                      "connectionName": "shared_sharepointonline",
+                                      "operationId": "PatchItem"
+                                    },
+                                    "parameters": {
+                                      "dataset": "@parameters('spSiteUrl')",
+                                      "table": "@parameters('documentRegistryList')",
+                                      "id": "@items('Apply_to_each_item_to_stamp')?['itemId']",
+                                      "item/EscalationLevel": "@items('Apply_to_each_item_to_stamp')?['computedTier']",
+                                      "item/LastReminderSent": "@{utcNow()}"
+                                    },
+                                    "authentication": "@parameters('$authentication')"
+                                  },
+                                  "runtimeConfiguration": {
+                                    "retryPolicy": { "type": "exponential", "count": 4, "interval": "PT10S", "minimumInterval": "PT5S", "maximumInterval": "PT1M" }
+                                  }
+                                }
+                              }
+                            },
+                            "Catch_stamp_escalation_state": {
+                              "type": "Scope",
+                              "runAfter": { "Try_stamp_escalation_state": ["Failed", "TimedOut"] },
+                              "actions": {
+                                "Append_stamp_failure": {
+                                  "type": "AppendToArrayVariable",
+                                  "runAfter": {},
+                                  "inputs": {
+                                    "name": "FailureLog",
+                                    "value": {
+                                      "stage": "Update_escalation_state",
+                                      "owner": "@items('Apply_to_each_owner')",
+                                      "itemId": "@items('Apply_to_each_item_to_stamp')?['itemId']",
+                                      "documentId": "@items('Apply_to_each_item_to_stamp')?['documentId']",
+                                      "tier": "@items('Apply_to_each_item_to_stamp')?['computedTier']",
+                                      "impact": "ACTION REQUIRED: the notification for this document WAS delivered but EscalationLevel was not advanced after four retries. Until EscalationLevel is set to the tier above by hand, this escalation will be re-sent every morning.",
+                                      "detail": "@result('Try_stamp_escalation_state')"
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      },
+                      "else": { "actions": {} }
+                    }
+                  }
+                },
+                "Catch_owner": {
+                  "type": "Scope",
+                  "runAfter": { "Try_owner": ["Failed", "TimedOut"] },
+                  "actions": {
+                    "Compose_owner_failure": {
+                      "type": "Compose",
+                      "runAfter": {},
+                      "inputs": {
+                        "stage": "Apply_to_each_owner",
+                        "owner": "@items('Apply_to_each_owner')",
+                        "detail": "@result('Try_owner')"
+                      }
+                    },
+                    "Append_owner_failure": {
+                      "type": "AppendToArrayVariable",
+                      "runAfter": { "Compose_owner_failure": ["Succeeded"] },
+                      "inputs": {
+                        "name": "FailureLog",
+                        "value": "@outputs('Compose_owner_failure')"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "Compose_failure_log_html": {
+          "type": "Compose",
+          "description": "The FailureLog carries document identifiers and connector error text, both of which originate in data a person typed. It is HTML encoded before it is dropped into a mail body.",
+          "runAfter": { "Try": ["Succeeded", "Failed", "Skipped", "TimedOut"] },
+          "inputs": "@replace(replace(replace(replace(replace(string(variables('FailureLog')), '&', '&amp;'), '<', '&lt;'), '>', '&gt;'), '\"', '&quot;'), '''', '&#39;')"
+        },
+        "Report_partial_failures": {
+          "type": "If",
+          "description": "Non-fatal path: the run completed but at least one notification, manager lookup or EscalationLevel write-back failed. IT is told. The dead man's switch is a heartbeat now, so reporting here does not depend on the run's own status; a systemic failure sends this report as well as the Catch scope's, and the two carry different detail.",
+          "runAfter": { "Compose_failure_log_html": ["Succeeded"] },
+          "expression": {
+            "and": [{ "greater": ["@length(variables('FailureLog'))", 0] }]
+          },
+          "actions": {
+            "Send_partial_failure_report": {
+              "type": "OpenApiConnection",
+              "runAfter": {},
+              "inputs": {
+                "host": {
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_office365",
+                  "connectionName": "shared_office365",
+                  "operationId": "SendEmailV2"
+                },
+                "parameters": {
+                  "emailMessage/To": "@parameters('itAdminEmail')",
+                  "emailMessage/Subject": "ReguFlow Daily Reminder completed with @{length(variables('FailureLog'))} handled failure(s)",
+                  "emailMessage/Body": "<html><body style=\"font-family:Segoe UI,Arial,sans-serif\"><p>The ReguFlow Daily Reminder flow completed, but the following non-fatal failures were handled and logged.</p><pre style=\"white-space:pre-wrap\">@{outputs('Compose_failure_log_html')}</pre></body></html>",
+                  "emailMessage/Importance": "Normal"
+                },
+                "authentication": "@parameters('$authentication')"
+              }
+            }
+          },
+          "else": { "actions": {} }
+        },
+        "Catch": {
+          "type": "Scope",
+          "description": "Systemic failure path. Reports to IT and then deliberately terminates the run as Failed so that FlowHealthMonitor (PRD section 9) sees a missed day rather than a false green.",
+          "runAfter": { "Try": ["Failed", "TimedOut"] },
+          "actions": {
+            "Compose_run_failure": {
+              "type": "Compose",
+              "runAfter": {},
+              "inputs": "@result('Try')"
+            },
+            "Compose_run_failure_html": {
+              "type": "Compose",
+              "description": "The failure detail quotes the inputs of whatever action failed, which can include a document name. HTML encoded before it reaches the mail body.",
+              "runAfter": { "Compose_run_failure": ["Succeeded"] },
+              "inputs": "@replace(replace(replace(replace(replace(string(outputs('Compose_run_failure')), '&', '&amp;'), '<', '&lt;'), '>', '&gt;'), '\"', '&quot;'), '''', '&#39;')"
+            },
+            "Send_run_failure_report": {
+              "type": "OpenApiConnection",
+              "runAfter": { "Compose_run_failure_html": ["Succeeded"] },
+              "inputs": {
+                "host": {
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_office365",
+                  "connectionName": "shared_office365",
+                  "operationId": "SendEmailV2"
+                },
+                "parameters": {
+                  "emailMessage/To": "@parameters('itAdminEmail')",
+                  "emailMessage/Subject": "ReguFlow Daily Reminder FAILED on @{formatDateTime(convertFromUtc(utcNow(), parameters('flowTimeZone')), 'yyyy-MM-dd')}",
+                  "emailMessage/Body": "<html><body style=\"font-family:Segoe UI,Arial,sans-serif\"><p>The ReguFlow Daily Reminder flow failed. No reminders were sent for the failed portion of the run and no EscalationLevel values were advanced for it, so a successful re-run will send the missed notifications.</p><pre style=\"white-space:pre-wrap\">@{outputs('Compose_run_failure_html')}</pre></body></html>",
+                  "emailMessage/Importance": "High"
+                },
+                "authentication": "@parameters('$authentication')"
+              }
+            },
+            "Set_run_failed": {
+              "type": "SetVariable",
+              "runAfter": { "Send_run_failure_report": ["Succeeded", "Failed", "TimedOut"] },
+              "inputs": { "name": "RunFailed", "value": true }
+            }
+          }
+        },
+        "Compose_heartbeat_value": {
+          "type": "Compose",
+          "description": "HEARTBEAT (contract escalation.deadMansSwitch.mechanism = 'heartbeat'). Written at the end of EVERY run - including a run that found nothing to send and a run whose body failed - because the question it answers is 'is this flow still executing at all', which is a different question from 'did today's run succeed'. A failed run is reported separately by Send_run_failure_report and by the Failed run status below, so refreshing the heartbeat here cannot hide a failure; leaving it unrefreshed on a quiet day, by contrast, WOULD have raised a false dead man's switch alert.",
+          "runAfter": {
+            "Catch": ["Succeeded", "Failed", "Skipped", "TimedOut"],
+            "Report_partial_failures": ["Succeeded", "Failed", "Skipped", "TimedOut"]
+          },
+          "inputs": "@formatDateTime(utcNow(), 'yyyy-MM-ddTHH:mm:ssZ')"
+        },
+        "Get_heartbeat_row": {
+          "type": "OpenApiConnection",
+          "description": "Contract lists[SystemState]: StateKey is indexed and unique, so this is a single index-served row read and the upsert below can never create a duplicate.",
+          "runAfter": { "Compose_heartbeat_value": ["Succeeded"] },
+          "inputs": {
+            "host": {
+              "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+              "connectionName": "shared_sharepointonline",
+              "operationId": "GetItems"
+            },
+            "parameters": {
+              "dataset": "@parameters('spSiteUrl')",
+              "table": "@parameters('systemStateList')",
+              "$filter": "StateKey eq '@{parameters('heartbeatKey')}'",
+              "$top": 1
+            },
+            "authentication": "@parameters('$authentication')"
+          }
+        },
+        "Condition_heartbeat_row_exists": {
+          "type": "If",
+          "runAfter": { "Get_heartbeat_row": ["Succeeded"] },
+          "expression": {
+            "and": [{ "equals": ["@empty(body('Get_heartbeat_row')?['value'])", false] }]
+          },
+          "actions": {
+            "Patch_heartbeat": {
+              "type": "OpenApiConnection",
+              "runAfter": {},
+              "inputs": {
+                "host": {
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+                  "connectionName": "shared_sharepointonline",
+                  "operationId": "PatchItem"
+                },
+                "parameters": {
+                  "dataset": "@parameters('spSiteUrl')",
+                  "table": "@parameters('systemStateList')",
+                  "id": "@first(body('Get_heartbeat_row')?['value'])?['ID']",
+                  "item/StateValue": "@{outputs('Compose_heartbeat_value')}",
+                  "item/UpdatedAt": "@{outputs('Compose_heartbeat_value')}",
+                  "item/UpdatedBy": "ReguFlow-DailyReminder"
+                },
+                "authentication": "@parameters('$authentication')"
+              },
+              "runtimeConfiguration": {
+                "retryPolicy": { "type": "exponential", "count": 4, "interval": "PT10S", "minimumInterval": "PT5S", "maximumInterval": "PT1M" }
+              }
+            }
+          },
+          "else": {
+            "actions": {
+              "Create_heartbeat": {
+                "type": "OpenApiConnection",
+                "description": "First run after provisioning. StateKey is unique, so a race between two runs surfaces as a rejected write rather than two heartbeat rows.",
+                "runAfter": {},
+                "inputs": {
+                  "host": {
+                    "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline",
+                    "connectionName": "shared_sharepointonline",
+                    "operationId": "PostItem"
+                  },
+                  "parameters": {
+                    "dataset": "@parameters('spSiteUrl')",
+                    "table": "@parameters('systemStateList')",
+                    "item/Title": "@{parameters('heartbeatKey')}",
+                    "item/StateKey": "@{parameters('heartbeatKey')}",
+                    "item/StateValue": "@{outputs('Compose_heartbeat_value')}",
+                    "item/UpdatedAt": "@{outputs('Compose_heartbeat_value')}",
+                    "item/UpdatedBy": "ReguFlow-DailyReminder"
+                  },
+                  "authentication": "@parameters('$authentication')"
+                }
+              }
+            }
+          }
+        },
+        "Condition_run_outcome": {
+          "type": "If",
+          "description": "The run is failed AFTER the heartbeat has been refreshed: a truncated registry read or a failed body scope must be visible in run history and in the failure email, and the heartbeat exists to answer a different question. A heartbeat write that itself fails leaves the row stale, which is exactly the signal the monitor should raise.",
+          "runAfter": { "Condition_heartbeat_row_exists": ["Succeeded", "Failed", "Skipped", "TimedOut"] },
+          "expression": {
+            "or": [
+              { "equals": ["@variables('RunFailed')", true] },
+              { "equals": ["@variables('Truncated')", true] }
+            ]
+          },
+          "actions": {
+            "Terminate_as_failed": {
+              "type": "Terminate",
+              "runAfter": {},
+              "inputs": {
+                "runStatus": "Failed",
+                "runError": {
+                  "code": "ReguFlowDailyReminderFailed",
+                  "message": "The Daily Reminder body scope failed, or the registry paging loop truncated the reminder set. IT has been notified and the details are in the FailureLog of this run. The run is marked Failed on purpose so the incomplete day is visible."
+                }
+              }
+            }
+          },
+          "else": { "actions": {} }
+        }
+      },
+      "outputs": {}
+    }
+  }
+}

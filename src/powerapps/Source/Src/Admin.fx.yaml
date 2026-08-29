@@ -1,0 +1,1083 @@
+# =============================================================================
+# Admin - audit log viewer, export, and configuration (PRD 3.2.6, 6.1)
+#
+# SECURITY NOTE - READ THIS BEFORE TRUSTING THE VISIBILITY RULES BELOW.
+# Every Visible / DisplayMode / Navigate guard on this screen is DEFENCE IN
+# DEPTH ONLY. Hiding a screen in a canvas app is not a security control: the
+# .msapp is downloaded to the client, every formula in it is readable, and a
+# determined user can call the SharePoint connector directly with the same
+# credentials the app uses. The only real boundary is the SharePoint list
+# permission set in contract.roles - Audit Log is Read for directors and
+# associates, None for reviewers and executives, and writable only by the
+# service account that runs the Audit Logger flow (contract NFR 8.1). If the
+# permissions are wrong, this screen being hidden changes nothing.
+#
+# The app therefore never writes to AuditLog. It only reads it.
+#
+# contract.lists.AuditLog.ClientIPAddress is deliberately never populated by
+# this app: Power Apps has no first-party client IP function, and the contract
+# says the column must never be relied on as a compliance control.
+# =============================================================================
+Admin As screen:
+    Properties:
+        Fill: =nfColorPageBg
+        OnVisible: |-
+            =// Defence in depth (see the header comment). RoleCanSeeScreen reads
+            // contract.roles[].screens, which grants Admin to RegulatoryDirectors
+            // and ITAdmins only.
+            If(
+                varUserRoleResolved && !RoleCanSeeScreen(varUserRole, "Admin"),
+                Notify("The administration screen is restricted to Regulatory Directors and IT Admins.", NotificationType.Error);
+                Navigate(
+                    If(RoleCanSeeScreen(varUserRole, "Dashboard"), Dashboard, Review),
+                    ScreenTransition.None
+                ),
+
+                IsEmpty(colAudit),
+                // The cursor MUST be seeded before the first page, because this
+                // screen pages downwards from the newest row.
+                Select(btnAuditSeedCursor);
+                Select(btnAuditLoadMore)
+            );
+
+            // Managers for the tier-3 escalation preview are resolved once, here,
+            // rather than once per gallery row per render (R-M11).
+            Select(btnBuildEscPreview)
+
+    Children:
+        - navRailA As rectangle:
+            Properties:
+                X: =0
+                Y: =0
+                Width: =200
+                Height: =Parent.Height
+                Fill: =RGBA(255, 255, 255, 1)
+                BorderColor: =nfColorBorder
+                BorderThickness: =1
+
+        - navBrandA As label:
+            Properties:
+                X: =20
+                Y: =20
+                Width: =160
+                Height: =32
+                Text: ="ReguFlow"
+                Color: =nfColorBrand
+                Size: =18
+                FontWeight: =FontWeight.Bold
+
+        - navDashboardA As button:
+            Properties:
+                X: =12
+                Y: =104
+                Width: =176
+                Height: =40
+                Text: ="Dashboard"
+                Align: =Align.Left
+                PaddingLeft: =16
+                Fill: =RGBA(255, 255, 255, 1)
+                Color: =nfColorTextPrimary
+                HoverFill: =nfColorSurfaceAlt
+                BorderColor: =nfColorBorder
+                BorderThickness: =1
+                Visible: |-
+                    =RoleCanSeeScreen(varUserRole, "Dashboard")
+                OnSelect: =Navigate(Dashboard, ScreenTransition.None)
+
+        - navRegistryA As button:
+            Properties:
+                X: =12
+                Y: =150
+                Width: =176
+                Height: =40
+                Text: ="Registry"
+                Align: =Align.Left
+                PaddingLeft: =16
+                Fill: =RGBA(255, 255, 255, 1)
+                Color: =nfColorTextPrimary
+                HoverFill: =nfColorSurfaceAlt
+                BorderColor: =nfColorBorder
+                BorderThickness: =1
+                Visible: |-
+                    =RoleCanSeeScreen(varUserRole, "Registry")
+                OnSelect: =Navigate(Registry, ScreenTransition.None)
+
+        - navReviewA As button:
+            Properties:
+                X: =12
+                Y: =196
+                Width: =176
+                Height: =40
+                Text: ="Review board"
+                Align: =Align.Left
+                PaddingLeft: =16
+                Fill: =RGBA(255, 255, 255, 1)
+                Color: =nfColorTextPrimary
+                HoverFill: =nfColorSurfaceAlt
+                BorderColor: =nfColorBorder
+                BorderThickness: =1
+                Visible: |-
+                    =RoleCanSeeScreen(varUserRole, "Review")
+                OnSelect: =Navigate(Review, ScreenTransition.None)
+
+        - navAdminA As button:
+            Properties:
+                X: =12
+                Y: =242
+                Width: =176
+                Height: =40
+                Text: ="Admin"
+                Align: =Align.Left
+                PaddingLeft: =16
+                Fill: =nfColorBrand
+                Color: =nfColorOnAccent
+                HoverFill: =nfColorBrandDark
+                BorderThickness: =0
+                OnSelect: =false
+
+        # ------------------------------------------------------------------
+        # Audit log viewer (read only)
+        # ------------------------------------------------------------------
+        - adminTitle As label:
+            Properties:
+                X: =228
+                Y: =20
+                Width: =420
+                Height: =32
+                Text: ="Audit log"
+                Size: =20
+                FontWeight: =FontWeight.Semibold
+                Color: =nfColorTextPrimary
+                Role: =TextRole.Heading1
+
+        - adminSubtitle As label:
+            Properties:
+                X: =228
+                Y: =52
+                Width: =700
+                Height: =22
+                Size: =9
+                Color: =nfColorTextSecondary
+                Text: ="Read only. Rows are written by the Audit Logger flow running as the ReguFlow service account."
+
+        - drpAuditAction As dropdown:
+            Properties:
+                X: =228
+                Y: =82
+                Width: =190
+                Height: =36
+                Value: ="ActionName"
+                AllowEmptySelection: =true
+                SelectMultiple: =false
+                AccessibleLabel: ="Filter by action"
+                Items: |-
+                    =// contract.lists.AuditLog.Action choices (v2.0.0), held
+                    // locally so the filter list costs no data-source call.
+                    Table(
+                        { ActionName: "StatusChange" },
+                        { ActionName: "OwnerChange" },
+                        { ActionName: "ReviewerChange" },
+                        { ActionName: "DueDateChange" },
+                        { ActionName: "ModuleChange" },
+                        { ActionName: "DocumentLinkChange" },
+                        { ActionName: "ApprovalDateChange" },
+                        { ActionName: "CommentsChange" },
+                        { ActionName: "DocumentUpload" },
+                        { ActionName: "DocumentCreated" },
+                        { ActionName: "DocumentDeleted" },
+                        { ActionName: "ReviewSubmitted" },
+                        { ActionName: "EscalationSent" }
+                    )
+
+        - drpAuditUser As dropdown:
+            Properties:
+                X: =430
+                Y: =82
+                Width: =210
+                Height: =36
+                Value: ="ActorName"
+                AllowEmptySelection: =true
+                SelectMultiple: =false
+                AccessibleLabel: ="Filter by user"
+                Items: |-
+                    =// Built from the rows already fetched. ActorUser is a Person
+                    // column, so it can never be filtered server-side anyway.
+                    Sort(
+                        ForAll(
+                            GroupBy(
+                                Filter(colAudit, Len(Coalesce(ActorEmail, "")) > 0),
+                                "ActorEmail",
+                                "ActorName",
+                                "ActorRows"
+                            ) As g,
+                            { ActorEmail: g.ActorEmail, ActorName: g.ActorName }
+                        ),
+                        ActorName,
+                        SortOrder.Ascending
+                    )
+
+        # contract v2.0.0 gives AuditLog an indexed DocumentIDText column, so
+        # "what happened to REG-2026-0042" is finally a server-side query
+        # instead of a scroll. The Lookup column could never be filtered.
+        - txtAuditDoc As text:
+            Properties:
+                X: =652
+                Y: =82
+                Width: =190
+                Height: =36
+                HintText: ="Document ID starts with..."
+                Default: =varAuditDocumentId
+                BorderColor: =nfColorBorder
+                AccessibleLabel: ="Filter by document ID prefix"
+
+        - dpAuditFrom As datepicker:
+            Properties:
+                X: =228
+                Y: =122
+                Width: =150
+                Height: =36
+                # Rolling 30-day window by default (R-H4). An unbounded query
+                # over a seven-year retention window is slow and almost never
+                # what an administrator wants.
+                DefaultDate: |-
+                    =DateAdd(varTodayDay, -nfAuditDefaultWindowDays, TimeUnit.Days)
+                BorderColor: =nfColorBorder
+                AccessibleLabel: ="Audit from date"
+
+        - dpAuditTo As datepicker:
+            Properties:
+                X: =390
+                Y: =122
+                Width: =150
+                Height: =36
+                DefaultDate: =Blank()
+                BorderColor: =nfColorBorder
+                AccessibleLabel: ="Audit to date"
+
+        - btnAuditApply As button:
+            Properties:
+                X: =552
+                Y: =122
+                Width: =110
+                Height: =36
+                Text: ="Apply"
+                Fill: =nfColorBrand
+                Color: =nfColorOnAccent
+                HoverFill: =nfColorBrandDark
+                BorderThickness: =0
+                OnSelect: |-
+                    =Set(varAuditAction, drpAuditAction.Selected.ActionName);
+                    Set(varAuditActorEmail, Lower(Coalesce(drpAuditUser.Selected.ActorEmail, "")));
+                    Set(varAuditDocumentId, Trim(txtAuditDoc.Text));
+                    Set(
+                        varAuditFromUtc,
+                        If(
+                            IsBlank(dpAuditFrom.SelectedDate),
+                            ToUtcInstant(Date(1900, 1, 1)),
+                            ToUtcInstant(DayOnly(dpAuditFrom.SelectedDate))
+                        )
+                    );
+                    Set(
+                        varAuditToUtc,
+                        If(
+                            IsBlank(dpAuditTo.SelectedDate),
+                            ToUtcInstant(Date(2999, 12, 31)),
+                            ToUtcInstant(DateAdd(DayOnly(dpAuditTo.SelectedDate), 1, TimeUnit.Days))
+                        )
+                    );
+                    Clear(colAudit);
+                    Set(varAuditCursorSeeded, false);
+                    Set(varAuditHasMore, true);
+                    Select(btnAuditSeedCursor);
+                    Select(btnAuditLoadMore)
+
+        - btnAuditRecent As button:
+            Properties:
+                X: =674
+                Y: =122
+                Width: =180
+                Height: =36
+                Text: |-
+                    ="Last " & nfAuditDefaultWindowDays & " days"
+                Size: =10
+                Fill: =RGBA(255, 255, 255, 1)
+                Color: =nfColorTextPrimary
+                BorderColor: =nfColorBorder
+                BorderThickness: =1
+                OnSelect: |-
+                    =Reset(drpAuditAction);
+                    Reset(drpAuditUser);
+                    Reset(txtAuditDoc);
+                    Reset(dpAuditFrom);
+                    Reset(dpAuditTo);
+                    Set(varAuditAction, Blank());
+                    Set(varAuditActorEmail, "");
+                    Set(varAuditDocumentId, "");
+                    Set(varAuditFromUtc, ToUtcInstant(DateAdd(varTodayDay, -nfAuditDefaultWindowDays, TimeUnit.Days)));
+                    Set(varAuditToUtc, ToUtcInstant(Date(2999, 12, 31)));
+                    Clear(colAudit);
+                    Set(varAuditCursorSeeded, false);
+                    Set(varAuditHasMore, true);
+                    Select(btnAuditSeedCursor);
+                    Select(btnAuditLoadMore)
+
+        - lblAuditWindow As label:
+            Properties:
+                X: =866
+                Y: =122
+                Width: =Parent.Width - 1250
+                Height: =36
+                Size: =8
+                Color: =nfColorTextSecondary
+                Text: |-
+                    ="Newest first. Showing from "
+                    & Text(SpDay(varAuditFromUtc), "[$-en-US]yyyy-mm-dd")
+                    & " onwards."
+
+        # Hidden worker: seeds the DESCENDING paging cursor from the highest
+        # audit row id, so page 1 is this morning rather than day one (R-H4).
+        - btnAuditSeedCursor As button:
+            Properties:
+                X: =-400
+                Y: =-400
+                Width: =1
+                Height: =1
+                Visible: =false
+                Text: ="Seed audit cursor"
+                OnSelect: |-
+                    =// DELEGATION: Sort on ID descending, First() of it - SharePoint
+                    // always indexes ID, so this is a single-row server query.
+                    // The cursor is max + 1 because the page predicate is strict
+                    // ("ID < cursor"), and the newest row must be inside page 1.
+                    Set(
+                        varAuditCursor,
+                        Coalesce(First(Sort(AuditLog, ID, SortOrder.Descending)).ID, 0) + 1
+                    );
+                    Set(varAuditCursorSeeded, true)
+
+        - galAudit As gallery.galleryVertical:
+            Properties:
+                X: =228
+                Y: =168
+                Width: =Parent.Width - 620
+                Height: =Parent.Height - 240
+                TemplateSize: =62
+                TemplatePadding: =4
+                ShowScrollbar: =true
+                Items: |-
+                    =// DELEGATION: colAudit was populated by the delegable query in
+                    // btnAuditLoadMore. ActorUser is a SharePoint Person column and
+                    // is therefore filtered here, client-side, over the rows that
+                    // query already narrowed by Action, document and timestamp.
+                    //
+                    // Sorted by ID descending, not by EventTimestamp: ID descending
+                    // is the order the pages actually arrive in, so the gallery
+                    // order and the paging order are the same thing and "load more"
+                    // always appends older rows to the bottom. Sorting the loaded
+                    // page by timestamp made the ordering LOOK newest-first while
+                    // the page underneath was oldest-first (R-H4).
+                    Sort(
+                        Filter(
+                            colAudit,
+                            Len(varAuditActorEmail) = 0 || ActorEmail = varAuditActorEmail
+                        ),
+                        ID,
+                        SortOrder.Descending
+                    )
+            Children:
+                - auditCard As rectangle:
+                    Properties:
+                        X: =0
+                        Y: =0
+                        Width: =Parent.TemplateWidth - 16
+                        Height: =56
+                        Fill: =nfColorSurface
+                        BorderColor: =nfColorBorder
+                        BorderThickness: =1
+
+                - auditWhen As label:
+                    Properties:
+                        X: =12
+                        Y: =4
+                        Width: =160
+                        Height: =22
+                        Size: =9
+                        Color: =nfColorTextSecondary
+                        Text: |-
+                            =Text(ThisItem.EventTimestamp, DateTimeFormat.ShortDateTime24)
+
+                - auditAction As label:
+                    Properties:
+                        X: =176
+                        Y: =4
+                        Width: =150
+                        Height: =22
+                        Size: =10
+                        FontWeight: =FontWeight.Semibold
+                        Color: =nfColorTextPrimary
+                        Text: =ThisItem.ActionName
+
+                - auditDoc As label:
+                    Properties:
+                        X: =332
+                        Y: =4
+                        Width: =150
+                        Height: =22
+                        Size: =10
+                        Color: =nfColorTextPrimary
+                        Text: =Coalesce(ThisItem.DocumentIDText, "-")
+
+                - auditActor As label:
+                    Properties:
+                        X: =488
+                        Y: =4
+                        Width: =Parent.TemplateWidth - 510
+                        Height: =22
+                        Size: =10
+                        Color: =nfColorTextSecondary
+                        Text: =Coalesce(ThisItem.ActorName, "-")
+
+                - auditChange As label:
+                    Properties:
+                        X: =12
+                        Y: =28
+                        Width: =Parent.TemplateWidth - 40
+                        Height: =22
+                        Size: =9
+                        Color: =nfColorTextSecondary
+                        Text: |-
+                            ="from " & Coalesce(ThisItem.OldValue, "(blank)")
+                            & " to " & Coalesce(ThisItem.NewValue, "(blank)")
+                            & If(
+                                Len(Coalesce(ThisItem.ClientIPAddress, "")) = 0,
+                                "",
+                                "   IP " & ThisItem.ClientIPAddress
+                            )
+
+        - lblAuditCount As label:
+            Properties:
+                X: =228
+                Y: =Parent.Height - 60
+                Width: =360
+                Height: =32
+                Size: =10
+                Color: =nfColorTextSecondary
+                Text: |-
+                    ="Loaded " & CountRows(colAudit) & " audit rows, newest first"
+                    & If(varAuditHasMore, " - load more for older rows", " - end of results")
+
+        - btnAuditLoadMore As button:
+            Properties:
+                X: =596
+                Y: =Parent.Height - 60
+                Width: =160
+                Height: =34
+                Text: |-
+                    =If(varAuditLoading, "Loading...", "Load next " & varRegistryPageSize)
+                DisplayMode: |-
+                    =If(varAuditHasMore && !varAuditLoading, DisplayMode.Edit, DisplayMode.Disabled)
+                Fill: =nfColorSurface
+                Color: =nfColorBrand
+                BorderColor: =nfColorBrand
+                BorderThickness: =1
+                OnSelect: |-
+                    =// THE audit query. contract.performanceTargets.auditQuerySeconds = 3.
+                    //
+                    // THIS PAGES BACKWARDS, NEWEST FIRST (R-H4). It used to walk
+                    // "ID > cursor" upwards from 0, which meant page 1 was the
+                    // OLDEST hundred rows the list has ever held. On day 400 of a
+                    // system writing ~100 rows a day, a director had to press
+                    // "Load next 100" four hundred times to reach this morning; the
+                    // CSV export exported the oldest hundred rows; and the actor
+                    // dropdown was built from people who were active a year ago.
+                    // Descending from the maximum id (seeded by btnAuditSeedCursor)
+                    // puts today on page 1, which is what every use of an audit log
+                    // starts from.
+                    //
+                    // DELEGATION:
+                    //   ID < varAuditCursor               delegable ('lt' on the item id) -
+                    //                                     this is the paging cursor.
+                    //   EventTimestamp >= varAuditFromUtc delegable ('ge', indexed DateTime).
+                    //   EventTimestamp < varAuditToUtc    delegable ('lt', indexed DateTime).
+                    //   Action.Value = varAuditAction     delegable ('eq', indexed Choice).
+                    //   StartsWith(DocumentIDText, ...)   delegable ('startswith' on the
+                    //                                     indexed Text column contract
+                    //                                     v2.0.0 added; the Lookup column
+                    //                                     it denormalises is delegable
+                    //                                     under no operator at all).
+                    //   Sort(..., ID) descending          delegable.
+                    // ActorUser is a Person column: not delegable under any operator,
+                    // so it is applied client-side in galAudit.Items.
+                    // Search() and 'in' are not used - neither delegates for SharePoint.
+                    Set(varAuditLoading, true);
+
+                    ClearCollect(
+                        colAuditTemp,
+                        ForAll(
+                            FirstN(
+                                Sort(
+                                    If(
+                                        !IsBlank(varAuditAction),
+                                        Filter(
+                                            AuditLog,
+                                            ID < varAuditCursor,
+                                            EventTimestamp >= varAuditFromUtc,
+                                            EventTimestamp < varAuditToUtc,
+                                            StartsWith(DocumentIDText, varAuditDocumentId),
+                                            Action.Value = varAuditAction
+                                        ),
+                                        Filter(
+                                            AuditLog,
+                                            ID < varAuditCursor,
+                                            EventTimestamp >= varAuditFromUtc,
+                                            EventTimestamp < varAuditToUtc,
+                                            StartsWith(DocumentIDText, varAuditDocumentId)
+                                        )
+                                    ),
+                                    ID,
+                                    SortOrder.Descending
+                                ),
+                                varRegistryPageSize
+                            ) As a,
+                            {
+                                ID: a.ID,
+                                EventTimestamp: a.EventTimestamp,
+                                ActorName: a.ActorUser.DisplayName,
+                                ActorEmail: Lower(Coalesce(a.ActorUser.Email, "")),
+                                ActionName: a.Action.Value,
+                                // The denormalised Text column, not the Lookup. A
+                                // Lookup resolves its display value by join, so once
+                                // the registry row is deleted the audit entry renders
+                                // as "-" and seven years of history stops saying which
+                                // document it was about (R-M9).
+                                DocumentIDText: a.DocumentIDText,
+                                OldValue: a.OldValue,
+                                NewValue: a.NewValue,
+                                ClientIPAddress: a.ClientIPAddress
+                            }
+                        )
+                    );
+
+                    Collect(colAudit, colAuditTemp);
+                    Set(varAuditHasMore, CountRows(colAuditTemp) = varRegistryPageSize);
+                    // Descending paging walks the cursor DOWN, so the next page
+                    // starts below the lowest id this page returned.
+                    Set(varAuditCursor, Coalesce(Min(colAuditTemp, ID), varAuditCursor));
+                    Clear(colAuditTemp);
+                    Set(varAuditLoading, false)
+
+        - btnAuditExport As button:
+            Properties:
+                X: =768
+                Y: =Parent.Height - 60
+                Width: =190
+                Height: =34
+                Text: ="Export to CSV"
+                Fill: =nfColorSurface
+                Color: =nfColorBrand
+                BorderColor: =nfColorBrand
+                BorderThickness: =1
+                DisplayMode: |-
+                    =If(CountRows(colAudit) > 0, DisplayMode.Edit, DisplayMode.Disabled)
+                OnSelect: |-
+                    =// Exports exactly the rows currently loaded and filtered, as
+                    // RFC 4180 CSV, newest first - the same order as the gallery,
+                    // and no longer the oldest hundred rows in the list (R-H4).
+                    //
+                    // CsvCell() quotes per RFC 4180 AND neutralises a leading
+                    // = + - @ or tab, which a spreadsheet would otherwise execute
+                    // as a formula when the export is opened (sec M8).
+                    //
+                    // The file is handed to the browser as a data: URI. That keeps the
+                    // export self-contained (no flow, no mailbox, no extra connector),
+                    // but browsers cap data: URI navigations at a few megabytes, so
+                    // very large exports should be produced by a Power Automate flow
+                    // writing to the document library instead. Load more rows first if
+                    // the export needs to cover a longer window.
+                    Set(
+                        varAuditCsv,
+                        "Timestamp,User,UserEmail,Action,DocumentID,OldValue,NewValue,IPAddress"
+                        & Char(13) & Char(10)
+                        & Concat(
+                            Sort(
+                                Filter(
+                                    colAudit,
+                                    Len(varAuditActorEmail) = 0 || ActorEmail = varAuditActorEmail
+                                ),
+                                ID,
+                                SortOrder.Descending
+                            ) As r,
+                            CsvCell(Text(r.EventTimestamp, DateTimeFormat.UTC)) & ","
+                            & CsvCell(r.ActorName) & ","
+                            & CsvCell(r.ActorEmail) & ","
+                            & CsvCell(r.ActionName) & ","
+                            & CsvCell(r.DocumentIDText) & ","
+                            & CsvCell(r.OldValue) & ","
+                            & CsvCell(r.NewValue) & ","
+                            & CsvCell(r.ClientIPAddress),
+                            Char(13) & Char(10)
+                        )
+                    );
+                    Download("data:text/csv;charset=utf-8," & EncodeUrl(varAuditCsv))
+
+        # ------------------------------------------------------------------
+        # Configuration
+        # ------------------------------------------------------------------
+        - cfgPanel As groupContainer.manualLayoutContainer:
+            Properties:
+                X: =Parent.Width - 380
+                Y: =168
+                Width: =356
+                Height: =Parent.Height - 192
+                Fill: =nfColorSurface
+                BorderColor: =nfColorBorder
+                BorderThickness: =1
+            Children:
+                - cfgTitle As label:
+                    Properties:
+                        X: =16
+                        Y: =12
+                        Width: =Parent.Width - 32
+                        Height: =26
+                        Size: =12
+                        FontWeight: =FontWeight.Semibold
+                        Color: =nfColorTextPrimary
+                        Text: ="Configuration"
+
+                - cfgTargetHeading As label:
+                    Properties:
+                        X: =16
+                        Y: =44
+                        Width: =Parent.Width - 32
+                        Height: =20
+                        Size: =10
+                        FontWeight: =FontWeight.Semibold
+                        Color: =nfColorTextPrimary
+                        Text: ="Submission target date"
+
+                - cfgTargetNote As label:
+                    Properties:
+                        X: =16
+                        Y: =64
+                        Width: =Parent.Width - 32
+                        Height: =58
+                        Size: =8
+                        Color: =nfColorTextSecondary
+                        Text: |-
+                            ="The contract defines no configuration list, so the programme target is stored on the documents themselves, in SubmissionTargetDate. Applying a target writes one value per document across the whole chosen scope. SubmissionTargetDate is NOT one of contract.auditing.trackedFields, so this bulk write produces NO audit rows - only the documents change. Every written document also wakes the Audit Logger and Module Completion flows, so a whole-programme write is several flow runs per document."
+
+                - cfgCurrentTarget As label:
+                    Properties:
+                        X: =16
+                        Y: =124
+                        Width: =Parent.Width - 32
+                        Height: =20
+                        Size: =9
+                        Color: =nfColorTextPrimary
+                        Text: |-
+                            ="Current effective target: "
+                            & If(
+                                IsBlank(varProgrammeTarget),
+                                "none set",
+                                Text(varProgrammeTarget, "[$-en-US]yyyy-mm-dd")
+                            )
+
+                - drpCfgScope As dropdown:
+                    Properties:
+                        X: =16
+                        Y: =148
+                        Width: =Parent.Width - 32
+                        Height: =34
+                        Items: =Sort(colModules, SortIndex, SortOrder.Ascending)
+                        Value: ="ModuleName"
+                        AllowEmptySelection: =true
+                        SelectMultiple: =false
+                        AccessibleLabel: ="Scope - leave empty to apply to every module"
+
+                - dpCfgTarget As datepicker:
+                    Properties:
+                        X: =16
+                        Y: =188
+                        Width: =Parent.Width - 32
+                        Height: =34
+                        DefaultDate: =varProgrammeTarget
+                        BorderColor: =nfColorBorder
+                        AccessibleLabel: ="New submission target date"
+
+                - btnCfgApplyTarget As button:
+                    Properties:
+                        X: =16
+                        Y: =228
+                        Width: =Parent.Width - 32
+                        Height: =34
+                        Text: |-
+                            =With(
+                                {
+                                    n:
+                                        CountRows(
+                                            Filter(
+                                                colScorecard,
+                                                IsBlank(drpCfgScope.Selected.ModuleName)
+                                                    || ModuleName = drpCfgScope.Selected.ModuleName
+                                            )
+                                        )
+                                },
+                                If(
+                                    varCfgConfirmTarget,
+                                    "Confirm: " & n & " documents, about " & (n * 3) & " flow runs",
+                                    "Apply submission target"
+                                )
+                            )
+                        Size: =10
+                        Fill: |-
+                            =If(varCfgConfirmTarget, nfColorDanger, nfColorBrand)
+                        Color: =nfColorOnAccent
+                        BorderThickness: =0
+                        DisplayMode: |-
+                            =If(IsBlank(dpCfgTarget.SelectedDate), DisplayMode.Disabled, DisplayMode.Edit)
+                        OnSelect: |-
+                            =// Two-click confirmation: this is a bulk write. The
+                            // confirm caption states BOTH numbers that matter - the
+                            // documents that will change and the flow runs that will
+                            // follow - because at ~500 documents this is roughly 1500
+                            // Power Automate runs against a seeded-licence budget, and
+                            // that was previously invisible until it had happened.
+                            If(
+                                !varCfgConfirmTarget,
+                                Set(varCfgConfirmTarget, true),
+
+                                // REFUSE while the scorecard is short. This used to
+                                // iterate colScorecard directly, so once the registry
+                                // passed the app's data row limit the write silently
+                                // covered only the rows that happened to be loaded and
+                                // still reported success - a partial programme-wide
+                                // date change, announced as a complete one (R-M7).
+                                varScorecardTruncated,
+                                Set(varCfgConfirmTarget, false);
+                                Notify(
+                                    "Not applied. The registry did not load completely, so a bulk write would cover only part of the scope and report success anyway. Raise the app's data row limit (Settings > General > Data row limit) and reload before applying a programme target.",
+                                    NotificationType.Error,
+                                    12000
+                                ),
+
+                                IfError(
+                                    // ONE delegated read of the scope, then one Patch
+                                    // per record that read returned. The previous
+                                    // version did a LookUp INSIDE the ForAll - a second
+                                    // server round trip for every document, so ~500
+                                    // documents cost ~500 lookups plus ~500 patches for
+                                    // records it could have fetched once.
+                                    //
+                                    // DELEGATION: ID > 0 is a delegable no-op predicate
+                                    // that keeps the query server-side; eCTDModule.Value
+                                    // is an indexed single-select Choice.
+                                    ClearCollect(
+                                        colTargetScope,
+                                        If(
+                                            IsBlank(drpCfgScope.Selected.ModuleName),
+                                            Filter(DocumentRegistry, ID > 0),
+                                            Filter(
+                                                DocumentRegistry,
+                                                ID > 0,
+                                                eCTDModule.Value = drpCfgScope.Selected.ModuleName
+                                            )
+                                        )
+                                    );
+
+                                    With(
+                                        {
+                                            expected:
+                                                CountRows(
+                                                    Filter(
+                                                        colScorecard,
+                                                        IsBlank(drpCfgScope.Selected.ModuleName)
+                                                            || ModuleName = drpCfgScope.Selected.ModuleName
+                                                    )
+                                                ),
+                                            loaded: CountRows(colTargetScope)
+                                        },
+                                        If(
+                                            // Second, independent truncation check: the
+                                            // scope read is capped by the same data row
+                                            // limit, so if it came back shorter than the
+                                            // scorecard says the scope is, refuse rather
+                                            // than write to a subset.
+                                            loaded <> expected,
+                                            Set(varCfgConfirmTarget, false);
+                                            Notify(
+                                                "Not applied. The scope query returned " & loaded & " documents but the scorecard counts " & expected & ". A bulk write now would be partial. Raise the app's data row limit and reload.",
+                                                NotificationType.Error,
+                                                12000
+                                            ),
+
+                                            ForAll(
+                                                colTargetScope As r,
+                                                Patch(
+                                                    DocumentRegistry,
+                                                    r,
+                                                    { SubmissionTargetDate: dpCfgTarget.SelectedDate }
+                                                )
+                                            );
+                                            Clear(colTargetScope);
+                                            Set(varProgrammeTarget, DayOnly(dpCfgTarget.SelectedDate));
+                                            Set(varCfgConfirmTarget, false);
+                                            Notify(
+                                                "Submission target applied to " & loaded & " documents. No audit rows are written: SubmissionTargetDate is not a tracked field. The dashboard picks the new target up on its next refresh.",
+                                                NotificationType.Success,
+                                                8000
+                                            )
+                                        )
+                                    ),
+
+                                    Set(varCfgConfirmTarget, false);
+                                    Notify("Submission target not applied: " & FirstError.Message, NotificationType.Error, 8000)
+                                )
+                            )
+
+                - cfgEscHeading As label:
+                    Properties:
+                        X: =16
+                        Y: =276
+                        Width: =Parent.Width - 32
+                        Height: =20
+                        Size: =10
+                        FontWeight: =FontWeight.Semibold
+                        Color: =nfColorTextPrimary
+                        Text: ="Escalation thresholds"
+
+                - cfgEscNote As label:
+                    Properties:
+                        X: =16
+                        Y: =296
+                        Width: =Parent.Width - 32
+                        Height: =58
+                        Size: =8
+                        Color: =nfColorTextSecondary
+                        Text: |-
+                            ="contract.escalation.tiers is the authority and the daily reminder flow reads it directly. Editing the hours here changes the preview below only - it does not reconfigure the flow. To change the real thresholds, change the contract and redeploy the flow."
+
+                - txtEscTier2 As text:
+                    Properties:
+                        X: =16
+                        Y: =358
+                        Width: =150
+                        Height: =32
+                        Format: =TextFormat.Number
+                        Default: |-
+                            =Text(varEscalationTier2Hours)
+                        HintText: ="Tier 2 hours"
+                        BorderColor: =nfColorBorder
+                        AccessibleLabel: ="Tier 2 escalation threshold in hours"
+                        OnChange: |-
+                            =Set(varEscalationTier2Hours, Max(0, Value(txtEscTier2.Text)));
+                            Select(btnBuildEscPreview)
+
+                - txtEscTier3 As text:
+                    Properties:
+                        X: =178
+                        Y: =358
+                        Width: =150
+                        Height: =32
+                        Format: =TextFormat.Number
+                        Default: |-
+                            =Text(varEscalationTier3Hours)
+                        HintText: ="Tier 3 hours"
+                        BorderColor: =nfColorBorder
+                        AccessibleLabel: ="Tier 3 escalation threshold in hours"
+                        OnChange: |-
+                            =Set(varEscalationTier3Hours, Max(0, Value(txtEscTier3.Text)));
+                            Select(btnBuildEscPreview)
+
+                - galEscPreview As gallery.galleryVertical:
+                    Properties:
+                        X: =10
+                        Y: =396
+                        Width: =Parent.Width - 20
+                        # Max() keeps the height positive on the minimum 640px
+                        # viewport; a negative Height is a runtime error, not a clamp.
+                        Height: =Max(60, Parent.Height - 410)
+                        TemplateSize: =62
+                        TemplatePadding: =4
+                        ShowScrollbar: =true
+                        Items: |-
+                            =// Bound to a COLLECTION, not to an expression. The rows and
+                            // the managers are built once by btnBuildEscPreview; a
+                            // gallery Items formula is re-evaluated on every render and
+                            // every scroll, which is exactly what made the manager
+                            // lookup below a connector call per visible row per frame
+                            // (R-M11).
+                            colEscPreview
+                    Children:
+                        - escTierPill As rectangle:
+                            Properties:
+                                X: =0
+                                Y: =0
+                                Width: =4
+                                Height: =56
+                                Fill: |-
+                                    =Switch(
+                                        ThisItem.Tier,
+                                        3, nfColorDanger,
+                                        2, nfColorWarning,
+                                        nfColorNeutral
+                                    )
+
+                        - escName As label:
+                            Properties:
+                                X: =12
+                                Y: =2
+                                Width: =Parent.TemplateWidth - 24
+                                Height: =20
+                                Size: =9
+                                Color: =nfColorTextPrimary
+                                Text: |-
+                                    ="Tier " & ThisItem.Tier & "  " & ThisItem.DocumentID & "  " & ThisItem.DocumentName
+
+                        - escOwner As label:
+                            Properties:
+                                X: =12
+                                Y: =22
+                                Width: =Parent.TemplateWidth - 24
+                                Height: =18
+                                Size: =8
+                                Color: =nfColorTextSecondary
+                                Text: |-
+                                    ="Owner " & Coalesce(ThisItem.OwnerName, "Unassigned")
+                                    & "  |  overdue " & ThisItem.OverdueHours & "h"
+                                    & "  |  already notified at tier " & ThisItem.AlreadyNotifiedTier
+
+                        - escManager As label:
+                            Properties:
+                                X: =12
+                                Y: =40
+                                Width: =Parent.TemplateWidth - 24
+                                Height: =16
+                                Size: =8
+                                Color: =nfColorTextSecondary
+                                Visible: =ThisItem.Tier >= 3
+                                Text: |-
+                                    =// PRD 5.1 / contract tier 3 also notifies the owner's
+                                    // manager. Resolved ONCE per distinct owner into
+                                    // colEscManagers when the preview is built - never
+                                    // from inside this template, where it re-fired on
+                                    // every render and every scroll for up to 25 rows
+                                    // (R-M11).
+                                    "Manager: "
+                                    & Coalesce(
+                                        LookUp(colEscManagers, OwnerEmail = ThisItem.OwnerEmail, ManagerName),
+                                        "not available"
+                                    )
+
+        # ------------------------------------------------------------------
+        # Hidden worker: builds the escalation preview AND resolves the tier-3
+        # managers, once, into collections the gallery simply reads (R-M11).
+        # ------------------------------------------------------------------
+        - btnBuildEscPreview As button:
+            Properties:
+                X: =-400
+                Y: =-400
+                Width: =1
+                Height: =1
+                Visible: =false
+                Text: ="Build escalation preview"
+                OnSelect: |-
+                    =// Which documents would escalate on the next daily run, using
+                    // the hours in the two boxes above. In-memory over colScorecard.
+                    // contract.escalation.excludedStatuses means Approved and
+                    // Submitted never escalate.
+                    ClearCollect(
+                        colEscPreview,
+                        FirstN(
+                            Sort(
+                                ForAll(
+                                    Filter(
+                                        colScorecard,
+                                        !IsReady,
+                                        !IsBlank(DueDay),
+                                        DueDay <= varTodayDay
+                                    ) As d,
+                                    With(
+                                        // Whole-day granularity: DueDate is a DateOnly column,
+                                        // so the finest overdue resolution available to the app
+                                        // is 24 hours. The daily reminder flow works from the
+                                        // same column, so the tiers line up.
+                                        { overdueHours: DateDiff(d.DueDay, varTodayDay, TimeUnit.Hours) },
+                                        {
+                                            ID: d.ID,
+                                            DocumentID: d.DocumentID,
+                                            DocumentName: d.DocumentName,
+                                            OwnerName: d.OwnerName,
+                                            OwnerEmail: d.OwnerEmail,
+                                            OverdueHours: overdueHours,
+                                            Tier:
+                                                If(
+                                                    overdueHours >= varEscalationTier3Hours, 3,
+                                                    overdueHours >= varEscalationTier2Hours, 2,
+                                                    1
+                                                ),
+                                            AlreadyNotifiedTier: Coalesce(d.EscalationLevel, 0)
+                                        }
+                                    )
+                                ),
+                                OverdueHours,
+                                SortOrder.Descending
+                            ),
+                            25
+                        )
+                    );
+
+                    // One directory call per DISTINCT tier-3 owner, at most once per
+                    // rebuild. GroupBy collapses the owners first, so two documents
+                    // owned by the same person cost one lookup, not two - and
+                    // scrolling costs none at all.
+                    IfError(
+                        ClearCollect(
+                            colEscManagers,
+                            ForAll(
+                                GroupBy(
+                                    Filter(colEscPreview, Tier >= 3, Len(Coalesce(OwnerEmail, "")) > 0),
+                                    "OwnerEmail",
+                                    "OwnerRows"
+                                ) As g,
+                                {
+                                    OwnerEmail: g.OwnerEmail,
+                                    ManagerName:
+                                        IfError(
+                                            Office365Users.ManagerV2(g.OwnerEmail).displayName,
+                                            "not available"
+                                        )
+                                }
+                            )
+                        ),
+                        Clear(colEscManagers)
+                    );
+
+                    Set(varEscPreviewBuilt, true)
+
+        - btnRefreshEscPreview As button:
+            Properties:
+                X: =Parent.Width - 380
+                Y: =Parent.Height - 22
+                Width: =160
+                Height: =18
+                Text: ="Rebuild preview"
+                Size: =8
+                Fill: =RGBA(255, 255, 255, 1)
+                Color: =nfColorBrand
+                BorderColor: =nfColorBorder
+                BorderThickness: =1
+                OnSelect: =Select(btnBuildEscPreview)
+
+        # ------------------------------------------------------------------
+        # Shared scorecard loader. The escalation preview and the submission
+        # target scope both read colScorecard, so this screen keeps it fresh
+        # itself rather than relying on the Dashboard having been visited.
+        # ------------------------------------------------------------------
+        - cmpScorecardLoaderA As ScorecardLoader:
+            Properties:
+                X: =-400
+                Y: =-400
+                Width: =1
+                Height: =1
+                Visible: =false
+                Active: =true

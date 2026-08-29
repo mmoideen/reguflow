@@ -1,0 +1,65 @@
+{
+  "$comment": [
+    "Design tokens for ReguFlow.",
+    "This file is for the studio designer and for anyone reading the repo. It is NOT the runtime",
+    "source of truth: every control binds to the named formulas in App.fx.yaml (nfColor*, nfHex*)",
+    "and to StatusFill() / GaugeZoneColor() / DueBandColor(), so the app renders identically whether",
+    "or not a theme is applied at import time. Keep the two in step - App.fx.yaml wins if they drift.",
+    "pac canvas unpack regenerates this file from the packed app; re-apply these values after an",
+    "unpack round trip."
+  ],
+  "ContractVersion": "1.0.0",
+  "CurrentTheme": "ReguFlowLight",
+  "Themes": [
+    {
+      "name": "ReguFlowLight",
+      "palette": {
+        "pageBackground": "#F7F9FC",
+        "surface": "#FFFFFF",
+        "surfaceAlt": "#F1F4F9",
+        "border": "#E1E5EB",
+        "textPrimary": "#1C2026",
+        "textSecondary": "#606874",
+        "onAccent": "#FFFFFF",
+        "brand": "#0F6CBD",
+        "brandDark": "#0B528F",
+        "neutral": "#4B5563",
+        "warning": "#B45309",
+        "success": "#107C10",
+        "danger": "#C4314B",
+        "purple": "#6B2FA0"
+      },
+      "typography": {
+        "fontFamily": "Segoe UI, Segoe, Arial, sans-serif",
+        "heading1": 20,
+        "heading2": 13,
+        "body": 10,
+        "caption": 9,
+        "micro": 8
+      },
+      "statusBadges": {
+        "$comment": "PRD 6.2. Every fill clears 4.5:1 against #FFFFFF, which is why every badge label is white.",
+        "Draft": { "fill": "#4B5563", "text": "#FFFFFF", "prdColour": "gray" },
+        "In Review": { "fill": "#0F6CBD", "text": "#FFFFFF", "prdColour": "blue" },
+        "QC Pending": { "fill": "#B45309", "text": "#FFFFFF", "prdColour": "orange" },
+        "Approved": { "fill": "#107C10", "text": "#FFFFFF", "prdColour": "green" },
+        "Submitted": { "fill": "#6B2FA0", "text": "#FFFFFF", "prdColour": "purple" },
+        "Rejected": { "fill": "#C4314B", "text": "#FFFFFF", "prdColour": "red" }
+      },
+      "gaugeZones": [
+        { "label": "red", "minInclusive": 0, "maxExclusive": 50, "hex": "#C4314B" },
+        { "label": "yellow", "minInclusive": 50, "maxExclusive": 80, "hex": "#B45309" },
+        { "label": "green", "minInclusive": 80, "maxInclusive": 100, "hex": "#107C10" },
+        { "label": "notApplicable", "hex": "#4B5563", "note": "Rendered as N/A. A module or registry with zero documents is never shown as 0% or 100% (contract.readinessScoring.emptyModuleBehaviour)." }
+      ],
+      "gaugeTrack": "#E1E5EB",
+      "dueDateBands": {
+        "$comment": "contract.dueDateBands. Documents in a ready status are shown as complete, never flagged.",
+        "overdue": { "hex": "#C4314B", "condition": "dueDate < today" },
+        "dueSoon": { "hex": "#B45309", "condition": "today <= dueDate <= today + 2 days" },
+        "onTrack": { "hex": "#107C10", "condition": "dueDate > today + 2 days" },
+        "complete": { "hex": "#107C10", "condition": "status in [Approved, Submitted]" }
+      }
+    }
+  ]
+}

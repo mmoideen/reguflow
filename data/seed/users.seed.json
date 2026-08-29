@@ -1,0 +1,122 @@
+[
+  {
+    "displayName": "Priya Raghunathan",
+    "UPN": "priya.raghunathan@contoso.com",
+    "jobTitle": "Senior Director, Regulatory Affairs",
+    "department": "Regulatory Affairs",
+    "roleKey": "RegulatoryDirectors",
+    "managerUpn": null
+  },
+  {
+    "displayName": "Karl Osterhagen",
+    "UPN": "karl.osterhagen@contoso.com",
+    "jobTitle": "Vice President, Technical Operations",
+    "department": "Technical Operations",
+    "roleKey": "Executives",
+    "managerUpn": null
+  },
+  {
+    "displayName": "Marcus Devlin",
+    "UPN": "marcus.devlin@contoso.com",
+    "jobTitle": "Director, Regulatory CMC",
+    "department": "Regulatory Affairs",
+    "roleKey": "RegulatoryDirectors",
+    "managerUpn": "priya.raghunathan@contoso.com"
+  },
+  {
+    "displayName": "Elena Vasquez",
+    "UPN": "elena.vasquez@contoso.com",
+    "jobTitle": "Manager, Regulatory Affairs",
+    "department": "Regulatory Affairs",
+    "roleKey": "RegulatoryAssociates",
+    "managerUpn": "priya.raghunathan@contoso.com"
+  },
+  {
+    "displayName": "Sofia Marchetti",
+    "UPN": "sofia.marchetti@contoso.com",
+    "jobTitle": "Associate Director, CMC Regulatory",
+    "department": "Regulatory Affairs",
+    "roleKey": "RegulatoryAssociates",
+    "managerUpn": "marcus.devlin@contoso.com"
+  },
+  {
+    "displayName": "Tomas Lindqvist",
+    "UPN": "tomas.lindqvist@contoso.com",
+    "jobTitle": "Senior Regulatory Associate",
+    "department": "Regulatory Affairs",
+    "roleKey": "RegulatoryAssociates",
+    "managerUpn": "elena.vasquez@contoso.com"
+  },
+  {
+    "displayName": "Aisha Bello",
+    "UPN": "aisha.bello@contoso.com",
+    "jobTitle": "Regulatory Associate",
+    "department": "Regulatory Affairs",
+    "roleKey": "RegulatoryAssociates",
+    "managerUpn": "elena.vasquez@contoso.com"
+  },
+  {
+    "displayName": "Hannah Reyes",
+    "UPN": "hannah.reyes@contoso.com",
+    "jobTitle": "Regulatory Associate, Labeling",
+    "department": "Regulatory Affairs",
+    "roleKey": "RegulatoryAssociates",
+    "managerUpn": "elena.vasquez@contoso.com"
+  },
+  {
+    "displayName": "Daniel Okonkwo",
+    "UPN": "daniel.okonkwo@contoso.com",
+    "jobTitle": "Regulatory Publishing Specialist",
+    "department": "Regulatory Operations",
+    "roleKey": "RegulatoryAssociates",
+    "managerUpn": "marcus.devlin@contoso.com"
+  },
+  {
+    "displayName": "Wei Chen",
+    "UPN": "wei.chen@contoso.com",
+    "jobTitle": "Principal Scientist, Analytical Development",
+    "department": "Technical Operations",
+    "roleKey": "DocumentReviewers",
+    "managerUpn": "karl.osterhagen@contoso.com"
+  },
+  {
+    "displayName": "Ravi Subramanian",
+    "UPN": "ravi.subramanian@contoso.com",
+    "jobTitle": "Director, Drug Product Development",
+    "department": "Technical Operations",
+    "roleKey": "DocumentReviewers",
+    "managerUpn": "karl.osterhagen@contoso.com"
+  },
+  {
+    "displayName": "Jonas Hartmann",
+    "UPN": "jonas.hartmann@contoso.com",
+    "jobTitle": "Senior Toxicologist, Nonclinical Safety",
+    "department": "Nonclinical Safety",
+    "roleKey": "DocumentReviewers",
+    "managerUpn": "karl.osterhagen@contoso.com"
+  },
+  {
+    "displayName": "Gabriela Santos",
+    "UPN": "gabriela.santos@contoso.com",
+    "jobTitle": "Director, Clinical Development",
+    "department": "Clinical Development",
+    "roleKey": "DocumentReviewers",
+    "managerUpn": "karl.osterhagen@contoso.com"
+  },
+  {
+    "displayName": "Mei-Ling Tan",
+    "UPN": "mei.tan@contoso.com",
+    "jobTitle": "Director, Biostatistics",
+    "department": "Biometrics",
+    "roleKey": "DocumentReviewers",
+    "managerUpn": "gabriela.santos@contoso.com"
+  },
+  {
+    "displayName": "Omar Haddad",
+    "UPN": "omar.haddad@contoso.com",
+    "jobTitle": "IT Systems Administrator, M365 Platform",
+    "department": "Information Technology",
+    "roleKey": "ITAdmins",
+    "managerUpn": "karl.osterhagen@contoso.com"
+  }
+]

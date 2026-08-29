@@ -1,0 +1,162 @@
+# =============================================================================
+# ModuleProgressBars - one bar per eCTD module (PRD 6.2)
+#
+# Input: ModuleData, a table of
+#   { ModuleName: Text, ModuleCaption: Text, SortIndex: Number,
+#     TotalCount: Number, ApprovedCount: Number }
+# Extra columns are ignored, so the Dashboard can pass colModuleReadiness
+# straight in.
+#
+# The percentage is computed here, by ReadinessPercent(), rather than being
+# passed in. That keeps contract.readinessScoring.emptyModuleBehaviour in one
+# place: a module with TotalCount = 0 gets Blank() back, is rendered as "N/A",
+# and the division never happens at all - so there is no divide-by-zero path
+# through this component.
+#
+# "Bars animate on load" is implemented with a one-shot timer and its Value
+# property. Components have no local scope for UpdateContext and cannot set
+# app variables without app scope, so reading tmrBarAnimation.Value directly
+# is both the simplest and the only self-contained way to drive the width.
+# =============================================================================
+ModuleProgressBars As component:
+    CustomProperties:
+        ModuleData:
+            PropertyKind: Input
+            DisplayName: Module data
+            Description: One row per eCTD module with ModuleName, ModuleCaption, SortIndex, TotalCount and ApprovedCount.
+            DataType: Table
+
+    Properties:
+        Width: =620
+        Height: =236
+        AccessAppScope: =true
+        ModuleData: |-
+            =Table(
+                { ModuleName: "Module 1", ModuleCaption: "Administrative and prescribing information", SortIndex: 1, TotalCount: 0, ApprovedCount: 0 },
+                { ModuleName: "Module 2", ModuleCaption: "Common technical document summaries",        SortIndex: 2, TotalCount: 0, ApprovedCount: 0 },
+                { ModuleName: "Module 3", ModuleCaption: "Quality",                                   SortIndex: 3, TotalCount: 0, ApprovedCount: 0 },
+                { ModuleName: "Module 4", ModuleCaption: "Nonclinical study reports",                 SortIndex: 4, TotalCount: 0, ApprovedCount: 0 },
+                { ModuleName: "Module 5", ModuleCaption: "Clinical study reports",                    SortIndex: 5, TotalCount: 0, ApprovedCount: 0 }
+            )
+
+    Children:
+        - tmrBarAnimation As timer:
+            Properties:
+                X: =-200
+                Y: =-200
+                Width: =1
+                Height: =1
+                Visible: =false
+                Duration: =600
+                Repeat: =false
+                AutoStart: =true
+
+        - galModuleBars As gallery.galleryVertical:
+            Properties:
+                X: =0
+                Y: =0
+                Width: =Parent.Width
+                Height: =Parent.Height
+                TemplateSize: =44
+                TemplatePadding: =2
+                ShowScrollbar: =false
+                Items: =Sort(ModuleData, SortIndex, SortOrder.Ascending)
+            Children:
+                - barModuleLabel As label:
+                    Properties:
+                        X: =0
+                        Y: =2
+                        Width: =120
+                        Height: =20
+                        Size: =10
+                        FontWeight: =FontWeight.Semibold
+                        Color: =nfColorTextPrimary
+                        Text: =ThisItem.ModuleName
+
+                - barCaption As label:
+                    Properties:
+                        X: =0
+                        Y: =20
+                        Width: =120
+                        Height: =18
+                        Size: =8
+                        Color: =nfColorTextSecondary
+                        Text: =Coalesce(ThisItem.ModuleCaption, "")
+
+                - barTrack As rectangle:
+                    Properties:
+                        X: =128
+                        Y: =10
+                        Width: =Parent.TemplateWidth - 128 - 132
+                        Height: =18
+                        Fill: =nfColorBorder
+
+                - barFill As rectangle:
+                    Properties:
+                        X: =128
+                        Y: =10
+                        Height: =18
+                        Visible: =ThisItem.TotalCount > 0
+                        Fill: |-
+                            =GaugeZoneColor(ReadinessPercent(ThisItem.ApprovedCount, ThisItem.TotalCount))
+                        Width: |-
+                            =// Every factor is guarded:
+                            //   * TotalCount = 0 short-circuits to 0 width and the module
+                            //     is labelled N/A instead - the bar is never drawn empty
+                            //     as if it were 0% complete, and never full.
+                            //   * ReadinessPercent() itself returns Blank() rather than
+                            //     dividing by a zero denominator.
+                            //   * tmrBarAnimation.Value / 600 is clamped to 1, so the
+                            //     bar grows once on load and then holds.
+                            With(
+                                {
+                                    pct: ReadinessPercent(ThisItem.ApprovedCount, ThisItem.TotalCount),
+                                    track: barTrack.Width,
+                                    progress: Min(1, tmrBarAnimation.Value / 600)
+                                },
+                                If(
+                                    ThisItem.TotalCount <= 0 || IsBlank(pct),
+                                    0,
+                                    track * (pct / 100) * progress
+                                )
+                            )
+
+                - barNotApplicable As label:
+                    Properties:
+                        X: =134
+                        Y: =10
+                        Width: =Parent.TemplateWidth - 134 - 132
+                        Height: =18
+                        Visible: =ThisItem.TotalCount <= 0
+                        Size: =8
+                        VerticalAlign: =VerticalAlign.Middle
+                        Color: =nfColorTextSecondary
+                        Text: ="N/A - no documents in this module"
+
+                - barCounts As label:
+                    Properties:
+                        X: =Parent.TemplateWidth - 128
+                        Y: =8
+                        Width: =124
+                        Height: =22
+                        Align: =Align.Right
+                        Size: =9
+                        Color: =nfColorTextPrimary
+                        Text: |-
+                            =If(
+                                ThisItem.TotalCount <= 0,
+                                "N/A",
+                                ThisItem.ApprovedCount & " / " & ThisItem.TotalCount
+                                & "   "
+                                & Text(ReadinessPercent(ThisItem.ApprovedCount, ThisItem.TotalCount), "[$-en-US]0")
+                                & "%"
+                            )
+                        AccessibleLabel: |-
+                            =If(
+                                ThisItem.TotalCount <= 0,
+                                ThisItem.ModuleName & " not applicable, no documents",
+                                ThisItem.ModuleName & " "
+                                & Text(ReadinessPercent(ThisItem.ApprovedCount, ThisItem.TotalCount), "[$-en-US]0")
+                                & " percent ready, "
+                                & ThisItem.ApprovedCount & " of " & ThisItem.TotalCount & " documents"
+                            )

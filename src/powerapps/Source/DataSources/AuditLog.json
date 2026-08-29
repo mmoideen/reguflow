@@ -1,0 +1,108 @@
+{
+  "$comment": "ReguFlow SharePoint list data source, generated from contracts/reguflow.contract.json v2.0.0. ${SHAREPOINT_SITE_URL} and ${AUDIT_LOG_LIST_GUID} are environment bindings, not literals: substitute the target site URL and the list GUID before packing (see src/powerapps/README.md, 'Binding the data sources').",
+  "ContractVersion": "2.0.0",
+  "ContractKey": "AuditLog",
+  "Description": "Append-only compliance record. Written exclusively by the Audit Logger flow running as the ReguFlow service account; no interactive user has write access.",
+  "DataSources": [
+    {
+      "Type": "ServiceInfo",
+      "Name": "Audit Log",
+      "ServiceKind": "SharePoint",
+      "ApiId": "/providers/microsoft.powerapps/apis/shared_sharepointonline",
+      "DatasetName": "${SHAREPOINT_SITE_URL}",
+      "TableName": "${AUDIT_LOG_LIST_GUID}",
+      "RelativeUrl": "Lists/AuditLog",
+      "TemplateType": 100,
+      "IsWritable": false,
+      "EnableVersioning": false,
+      "ColumnsMetadata": [
+        {
+          "Name": "EventTimestamp",
+          "DisplayName": "Timestamp",
+          "SharePointType": "DateTime",
+          "IsRequired": true,
+          "IsIndexed": true,
+          "DelegableOperators": "=, <>, <, <=, >, >=",
+          "Notes": "Explicit UTC event time. Internal name is EventTimestamp because 'Created' is the SharePoint system field and cannot be back-dated by a flow."
+        },
+        {
+          "Name": "ActorUser",
+          "DisplayName": "User",
+          "SharePointType": "User",
+          "IsRequired": true,
+          "IsIndexed": true,
+          "DelegableOperators": "none - Person columns are NEVER delegable under any operator",
+          "Notes": "Internal name is ActorUser; 'User' is too close to reserved naming and 'Author' is the system field for the flow's service account."
+        },
+        {
+          "Name": "Action",
+          "DisplayName": "Action",
+          "SharePointType": "Choice",
+          "IsRequired": true,
+          "IsIndexed": true,
+          "Choices": [
+            "StatusChange",
+            "OwnerChange",
+            "ReviewerChange",
+            "DueDateChange",
+            "ModuleChange",
+            "DocumentLinkChange",
+            "ApprovalDateChange",
+            "CommentsChange",
+            "DocumentUpload",
+            "DocumentCreated",
+            "DocumentDeleted",
+            "ReviewSubmitted",
+            "EscalationSent"
+          ],
+          "DelegableOperators": "=, <> (single select, via .Value)"
+        },
+        {
+          "Name": "RegistryDocumentID",
+          "DisplayName": "Document",
+          "SharePointType": "Lookup",
+          "IsRequired": true,
+          "IsIndexed": true,
+          "LookupList": "DocumentRegistry",
+          "LookupField": "DocumentID",
+          "DelegableOperators": "none - Lookup columns are NEVER delegable under any operator",
+          "Notes": "Delete behaviour is None (not Restrict) so that the 7-year audit record survives deletion of a registry row."
+        },
+        {
+          "Name": "DocumentIDText",
+          "DisplayName": "Document ID",
+          "SharePointType": "Text",
+          "IsRequired": true,
+          "IsIndexed": true,
+          "DelegableOperators": "=, <>, StartsWith",
+          "Notes": "Denormalised copy of the registry DocumentID, written at audit time by the Audit Logger flow. A SharePoint Lookup stores only the target row id and resolves its display value by join, so deleting a registry row leaves seven years of audit entries rendering as '-'. The Admin screen displays and filters on this column instead, which also makes 'what happened to REG-YYYY-NNNN' a delegable StartsWith query."
+        },
+        {
+          "Name": "OldValue",
+          "DisplayName": "Old Value",
+          "SharePointType": "Text",
+          "IsRequired": false,
+          "IsIndexed": false,
+          "DelegableOperators": "=, <>, StartsWith"
+        },
+        {
+          "Name": "NewValue",
+          "DisplayName": "New Value",
+          "SharePointType": "Text",
+          "IsRequired": false,
+          "IsIndexed": false,
+          "DelegableOperators": "=, <>, StartsWith"
+        },
+        {
+          "Name": "ClientIPAddress",
+          "DisplayName": "IP Address",
+          "SharePointType": "Text",
+          "IsRequired": false,
+          "IsIndexed": false,
+          "DelegableOperators": "=, <>, StartsWith",
+          "Notes": "Best-effort only. Power Apps has no first-party client IP function; this is populated from the Teams/host context when available and is left blank otherwise. It must never be relied on as a compliance control. 45 chars accommodates IPv6."
+        }
+      ]
+    }
+  ]
+}

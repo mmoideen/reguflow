@@ -1,0 +1,1897 @@
+# =============================================================================
+# Registry - document registry gallery (PRD 3.2.1, 6.1)
+#
+# DELEGATION POLICY FOR THIS SCREEN
+# ---------------------------------
+# contract.limits: SharePoint view threshold 5000, Power Apps delegation limit
+# 2000, expected document count ~500. A non-delegable predicate would silently
+# truncate at the delegation limit and under-report the registry, so:
+#
+#   * The server-side query in btnRegistryLoadMore.OnSelect uses ONLY operators
+#     the SharePoint connector delegates: '>' on ID, '=' on single-select
+#     Choice columns (eCTDModule, Status - both indexed), '>=' / '<' on the
+#     indexed DateTime column DueDate, and StartsWith() on Text columns.
+#   * Search() is never used: it is not delegable for SharePoint.
+#   * 'in' is never used in a query: it is not delegable for SharePoint.
+#   * CountRows() is never used over a data source: SharePoint cannot delegate
+#     it, so it would return a count of the first 2000 rows only.
+#   * Sort is only ever applied to ID, which SharePoint always indexes.
+#   * Owner is a Person column and Person predicates are NOT delegable against
+#     SharePoint under any operator. The owner filter therefore runs against
+#     OwnerEmailText, the indexed Text shadow the flows maintain (contract
+#     v2.0.0), with a delegable '='. Filtering the Person column client-side
+#     over an already-truncated page is what made "my documents" silently
+#     incomplete for anyone whose rows sat past the first page.
+#
+# Optional Choice and owner filters are expressed as explicit query variants
+# rather than as "IsBlank(var) || Col = var", because a predicate that mixes a
+# column comparison with a variable-only comparison is not reliably folded and
+# would fall back to client-side evaluation. Three optional predicates means
+# eight spelled-out variants; that is the price of never guessing whether a
+# query folded.
+# =============================================================================
+Registry As screen:
+    Properties:
+        Fill: =nfColorPageBg
+        OnVisible: |-
+            =// Defence in depth only - see README. The enforceable boundary is
+            // the SharePoint list permission set in contract.roles.
+            If(
+                varUserRoleResolved && !RoleCanSeeScreen(varUserRole, "Registry"),
+                Notify("You do not have access to the document registry.", NotificationType.Error);
+                Navigate(
+                    If(RoleCanSeeScreen(varUserRole, "Dashboard"), Dashboard, Review),
+                    ScreenTransition.None
+                ),
+
+                // Arriving from the Dashboard gauge, which cleared both the
+                // filter variables AND the loaded page. Put the filter controls
+                // back in step so the bar cannot show a selection that is no
+                // longer being applied (R-M4).
+                varRegistryFiltersDirty,
+                Reset(txtRegistrySearch);
+                Reset(drpRegistryModule);
+                Reset(drpRegistryStatus);
+                Reset(drpRegistryOwner);
+                Reset(dpRegistryDueFrom);
+                Reset(dpRegistryDueTo);
+                Set(varRegistryFiltersDirty, false);
+                Select(btnRegistryLoadMore),
+
+                IsEmpty(colRegistryPage),
+                Select(btnRegistryLoadMore)
+            )
+
+    Children:
+        - navRailR As rectangle:
+            Properties:
+                X: =0
+                Y: =0
+                Width: =200
+                Height: =Parent.Height
+                Fill: =RGBA(255, 255, 255, 1)
+                BorderColor: =nfColorBorder
+                BorderThickness: =1
+
+        - navBrandR As label:
+            Properties:
+                X: =20
+                Y: =20
+                Width: =160
+                Height: =32
+                Text: ="ReguFlow"
+                Color: =nfColorBrand
+                Size: =18
+                FontWeight: =FontWeight.Bold
+
+        - navDashboardR As button:
+            Properties:
+                X: =12
+                Y: =104
+                Width: =176
+                Height: =40
+                Text: ="Dashboard"
+                Align: =Align.Left
+                PaddingLeft: =16
+                Fill: =RGBA(255, 255, 255, 1)
+                Color: =nfColorTextPrimary
+                HoverFill: =nfColorSurfaceAlt
+                BorderColor: =nfColorBorder
+                BorderThickness: =1
+                Visible: |-
+                    =RoleCanSeeScreen(varUserRole, "Dashboard")
+                OnSelect: =Navigate(Dashboard, ScreenTransition.None)
+
+        - navRegistryR As button:
+            Properties:
+                X: =12
+                Y: =150
+                Width: =176
+                Height: =40
+                Text: ="Registry"
+                Align: =Align.Left
+                PaddingLeft: =16
+                Fill: =nfColorBrand
+                Color: =nfColorOnAccent
+                HoverFill: =nfColorBrandDark
+                BorderThickness: =0
+                Visible: |-
+                    =RoleCanSeeScreen(varUserRole, "Registry")
+                OnSelect: =false
+
+        - navReviewR As button:
+            Properties:
+                X: =12
+                Y: =196
+                Width: =176
+                Height: =40
+                Text: ="Review board"
+                Align: =Align.Left
+                PaddingLeft: =16
+                Fill: =RGBA(255, 255, 255, 1)
+                Color: =nfColorTextPrimary
+                HoverFill: =nfColorSurfaceAlt
+                BorderColor: =nfColorBorder
+                BorderThickness: =1
+                Visible: |-
+                    =RoleCanSeeScreen(varUserRole, "Review")
+                OnSelect: =Navigate(Review, ScreenTransition.None)
+
+        - navAdminR As button:
+            Properties:
+                X: =12
+                Y: =242
+                Width: =176
+                Height: =40
+                Text: ="Admin"
+                Align: =Align.Left
+                PaddingLeft: =16
+                Fill: =RGBA(255, 255, 255, 1)
+                Color: =nfColorTextPrimary
+                HoverFill: =nfColorSurfaceAlt
+                BorderColor: =nfColorBorder
+                BorderThickness: =1
+                Visible: |-
+                    =RoleCanSeeScreen(varUserRole, "Admin")
+                OnSelect: =Navigate(Admin, ScreenTransition.None)
+
+        # ------------------------------------------------------------------
+        # Filter bar
+        # ------------------------------------------------------------------
+        - regTitle As label:
+            Properties:
+                X: =228
+                Y: =20
+                Width: =400
+                Height: =32
+                Text: ="Document registry"
+                Size: =20
+                FontWeight: =FontWeight.Semibold
+                Color: =nfColorTextPrimary
+                Role: =TextRole.Heading1
+
+        - txtRegistrySearch As text:
+            Properties:
+                X: =228
+                Y: =60
+                Width: =300
+                Height: =36
+                HintText: ="Document ID or name starts with..."
+                Default: =varSearchText
+                BorderColor: =nfColorBorder
+                AccessibleLabel: ="Search by document ID or document name prefix"
+
+        - drpRegistryModule As dropdown:
+            Properties:
+                X: =540
+                Y: =60
+                Width: =160
+                Height: =36
+                Items: =Sort(colModules, SortIndex, SortOrder.Ascending)
+                Value: ="ModuleName"
+                AllowEmptySelection: =true
+                SelectMultiple: =false
+                AccessibleLabel: ="Filter by eCTD module"
+
+        - drpRegistryStatus As dropdown:
+            Properties:
+                X: =712
+                Y: =60
+                Width: =160
+                Height: =36
+                Items: =Sort(colStatuses, SortIndex, SortOrder.Ascending)
+                Value: ="StatusName"
+                AllowEmptySelection: =true
+                SelectMultiple: =false
+                AccessibleLabel: ="Filter by status"
+
+        - drpRegistryOwner As dropdown:
+            Properties:
+                X: =884
+                Y: =60
+                Width: =190
+                Height: =36
+                AllowEmptySelection: =true
+                SelectMultiple: =false
+                Value: ="OwnerName"
+                AccessibleLabel: ="Filter by owner"
+                Items: |-
+                    =// Owner options come from colScorecard, the full-registry
+                    // projection loaded once at bootstrap. GroupBy is used instead
+                    // of Distinct so that the email (used for matching) and the
+                    // display name (shown here) stay together on one row.
+                    Sort(
+                        ForAll(
+                            GroupBy(
+                                Filter(colScorecard, Len(Coalesce(OwnerEmail, "")) > 0),
+                                "OwnerEmail",
+                                "OwnerName",
+                                "OwnerDocs"
+                            ) As g,
+                            { OwnerEmail: g.OwnerEmail, OwnerName: g.OwnerName }
+                        ),
+                        OwnerName,
+                        SortOrder.Ascending
+                    )
+
+        - dpRegistryDueFrom As datepicker:
+            Properties:
+                X: =228
+                Y: =104
+                Width: =150
+                Height: =36
+                DefaultDate: =Blank()
+                BorderColor: =nfColorBorder
+                AccessibleLabel: ="Due date from"
+
+        - dpRegistryDueTo As datepicker:
+            Properties:
+                X: =390
+                Y: =104
+                Width: =150
+                Height: =36
+                DefaultDate: =Blank()
+                BorderColor: =nfColorBorder
+                AccessibleLabel: ="Due date to"
+
+        - chkRegistryOpenOnly As button:
+            Properties:
+                X: =552
+                Y: =104
+                Width: =180
+                Height: =36
+                Text: |-
+                    =If(varRegistryExcludeReady, "Showing open only", "Showing all statuses")
+                Size: =10
+                Fill: |-
+                    =If(varRegistryExcludeReady, nfColorBrand, RGBA(255, 255, 255, 1))
+                Color: |-
+                    =If(varRegistryExcludeReady, nfColorOnAccent, nfColorTextPrimary)
+                BorderColor: =nfColorBorder
+                BorderThickness: =1
+                OnSelect: =Set(varRegistryExcludeReady, !varRegistryExcludeReady)
+
+        - btnRegistryApply As button:
+            Properties:
+                X: =744
+                Y: =104
+                Width: =120
+                Height: =36
+                Text: ="Apply filters"
+                Fill: =nfColorBrand
+                Color: =nfColorOnAccent
+                HoverFill: =nfColorBrandDark
+                BorderThickness: =0
+                OnSelect: |-
+                    =// Capture the filter controls into variables, then reset the
+                    // paging cursor and re-run the single delegable query.
+                    Set(varSearchText, Trim(txtRegistrySearch.Text));
+                    Set(varFilterModule, drpRegistryModule.Selected.ModuleName);
+                    Set(varFilterStatus, drpRegistryStatus.Selected.StatusName);
+                    Set(varFilterOwnerEmail, Lower(Coalesce(drpRegistryOwner.Selected.OwnerEmail, "")));
+
+                    // Date bounds are converted to the UTC instants SharePoint
+                    // actually stores, so a document due today is never swept into
+                    // the previous day by the local-time offset. The upper bound is
+                    // exclusive and sits on the day AFTER the chosen date, so the
+                    // chosen day is fully included.
+                    Set(
+                        varDueFromUtc,
+                        If(
+                            IsBlank(dpRegistryDueFrom.SelectedDate),
+                            ToUtcInstant(Date(1900, 1, 1)),
+                            ToUtcInstant(DayOnly(dpRegistryDueFrom.SelectedDate))
+                        )
+                    );
+                    Set(
+                        varDueToUtc,
+                        If(
+                            IsBlank(dpRegistryDueTo.SelectedDate),
+                            ToUtcInstant(Date(2999, 12, 31)),
+                            ToUtcInstant(DateAdd(DayOnly(dpRegistryDueTo.SelectedDate), 1, TimeUnit.Days))
+                        )
+                    );
+
+                    Clear(colRegistryPage);
+                    Set(varRegistryCursor, 0);
+                    Set(varRegistryHasMore, true);
+                    Select(btnRegistryLoadMore)
+
+        - btnRegistryClear As button:
+            Properties:
+                X: =876
+                Y: =104
+                Width: =100
+                Height: =36
+                Text: ="Clear"
+                Fill: =RGBA(255, 255, 255, 1)
+                Color: =nfColorTextPrimary
+                BorderColor: =nfColorBorder
+                BorderThickness: =1
+                OnSelect: |-
+                    =Reset(txtRegistrySearch);
+                    Reset(drpRegistryModule);
+                    Reset(drpRegistryStatus);
+                    Reset(drpRegistryOwner);
+                    Reset(dpRegistryDueFrom);
+                    Reset(dpRegistryDueTo);
+                    Set(varSearchText, "");
+                    Set(varFilterModule, Blank());
+                    Set(varFilterStatus, Blank());
+                    Set(varFilterOwnerEmail, "");
+                    Set(varRegistryExcludeReady, false);
+                    Set(varDueFromUtc, ToUtcInstant(Date(1900, 1, 1)));
+                    Set(varDueToUtc, ToUtcInstant(Date(2999, 12, 31)));
+                    Clear(colRegistryPage);
+                    Set(varRegistryCursor, 0);
+                    Set(varRegistryHasMore, true);
+                    Select(btnRegistryLoadMore)
+
+        # ------------------------------------------------------------------
+        # Registry gallery
+        # ------------------------------------------------------------------
+        - galRegistry As gallery.galleryVertical:
+            Properties:
+                X: =228
+                Y: =152
+                Width: =748
+                Height: =Parent.Height - 216
+                TemplateSize: =72
+                TemplatePadding: =6
+                ShowScrollbar: =true
+                Items: |-
+                    =// The delegated query has already been run against SharePoint by
+                    // btnRegistryLoadMore and its results are in colRegistryPage.
+                    //
+                    // DELEGATION: the owner filter is NO LONGER applied here. It is
+                    // now a server-side '=' on the indexed OwnerEmailText shadow
+                    // column inside btnRegistryLoadMore, so a page never comes back
+                    // full of other people's documents that this filter then throws
+                    // away. The only predicate left is the open-only toggle, which
+                    // is a display refinement over the page already fetched.
+                    Sort(
+                        Filter(
+                            colRegistryPage,
+                            !varRegistryExcludeReady || !IsReadyStatus(StatusName)
+                        ),
+                        DueDay,
+                        SortOrder.Ascending
+                    )
+                OnSelect: |-
+                    =Set(varSelectedDocID, ThisItem.ID);
+                    // Read the live Comments value for the append-only thread. A
+                    // delegable LookUp on ID, one row.
+                    Set(varSelectedComments, LookUp(DocumentRegistry, ID = ThisItem.ID).Comments);
+                    Set(varShowCreate, false);
+                    Set(varShowDetail, true);
+                    Set(varDetailTab, "status");
+                    Reset(drpTargetStatus);
+                    Reset(txtStatusNote);
+                    // The edit tab's controls are Reset so their Default /
+                    // DefaultSelectedItems re-read from the newly selected row
+                    // instead of keeping the previous document's values.
+                    Reset(txtOwnerSearch);
+                    Reset(txtReviewerSearch);
+                    Reset(cboEditOwner);
+                    Reset(cboEditReviewer);
+                    Reset(dpEditDue);
+                    Reset(dpEditReviewDue)
+            Children:
+                - rowStripe As rectangle:
+                    Properties:
+                        X: =0
+                        Y: =0
+                        Width: =5
+                        Height: =66
+                        Fill: |-
+                            =DueBandColor(DueBandLabel(ThisItem.DueDay, ThisItem.StatusName, varTodayDay))
+
+                - rowCard As rectangle:
+                    Properties:
+                        X: =5
+                        Y: =0
+                        Width: =Parent.TemplateWidth - 25
+                        Height: =66
+                        Fill: =nfColorSurface
+                        BorderColor: =nfColorBorder
+                        BorderThickness: =1
+
+                - rowDocId As label:
+                    Properties:
+                        X: =18
+                        Y: =6
+                        Width: =110
+                        Height: =22
+                        Size: =10
+                        Color: =nfColorTextSecondary
+                        Text: =ThisItem.DocumentID
+
+                - rowDocName As label:
+                    Properties:
+                        X: =128
+                        Y: =6
+                        Width: =340
+                        Height: =22
+                        Size: =11
+                        FontWeight: =FontWeight.Semibold
+                        Color: =nfColorTextPrimary
+                        Text: =ThisItem.DocumentName
+
+                - rowMeta As label:
+                    Properties:
+                        X: =18
+                        Y: =32
+                        Width: =450
+                        Height: =24
+                        Size: =9
+                        Color: =nfColorTextSecondary
+                        Text: |-
+                            =ThisItem.ModuleName
+                            & If(IsBlank(ThisItem.Section), "", " " & ThisItem.Section)
+                            & "  |  " & Coalesce(ThisItem.OwnerName, "Unassigned")
+                            & If(IsBlank(ThisItem.DocVersion), "", "  |  v" & ThisItem.DocVersion)
+
+                # The reusable StatusBadge component. Screens can host it
+                # directly; DocumentCard cannot, because canvas components
+                # may not contain other components (see README).
+                - cmpRowStatus As StatusBadge:
+                    Properties:
+                        X: =Parent.TemplateWidth - 260
+                        Y: =14
+                        Width: =104
+                        Height: =26
+                        Status: =ThisItem.StatusName
+
+                - rowDue As label:
+                    Properties:
+                        X: =Parent.TemplateWidth - 148
+                        Y: =6
+                        Width: =128
+                        Height: =22
+                        Align: =Align.Right
+                        Size: =10
+                        Color: =nfColorTextPrimary
+                        Text: |-
+                            =If(
+                                IsBlank(ThisItem.DueDay),
+                                "No due date",
+                                Text(ThisItem.DueDay, "[$-en-US]yyyy-mm-dd")
+                            )
+
+                - rowBand As label:
+                    Properties:
+                        X: =Parent.TemplateWidth - 148
+                        Y: =30
+                        Width: =128
+                        Height: =22
+                        Align: =Align.Right
+                        Size: =9
+                        Color: |-
+                            =DueBandColor(DueBandLabel(ThisItem.DueDay, ThisItem.StatusName, varTodayDay))
+                        Text: |-
+                            =DueBandText(DueBandLabel(ThisItem.DueDay, ThisItem.StatusName, varTodayDay))
+
+        - lblRegistryCount As label:
+            Properties:
+                X: =228
+                Y: =Parent.Height - 58
+                Width: =430
+                Height: =32
+                Size: =10
+                Color: =nfColorTextSecondary
+                Text: |-
+                    ="Loaded " & CountRows(colRegistryPage) & " documents"
+                    & If(varRegistryHasMore, " - more available", " - end of results")
+
+        - btnRegistryLoadMore As button:
+            Properties:
+                X: =668
+                Y: =Parent.Height - 58
+                Width: =150
+                Height: =36
+                Text: |-
+                    =If(varRegistryLoading, "Loading...", "Load next " & varRegistryPageSize)
+                DisplayMode: |-
+                    =If(varRegistryHasMore && !varRegistryLoading, DisplayMode.Edit, DisplayMode.Disabled)
+                Fill: =nfColorSurface
+                Color: =nfColorBrand
+                BorderColor: =nfColorBrand
+                BorderThickness: =1
+                OnSelect: |-
+                    =// THE registry query. Every other control re-runs this one
+                    // button rather than repeating the expression, so there is a
+                    // single definition of what "a page of the registry" means.
+                    //
+                    // DELEGATION, predicate by predicate:
+                    //   ID > varRegistryCursor            delegable ('gt' on the SharePoint
+                    //                                     item id, which SharePoint always
+                    //                                     indexes). This is the paging
+                    //                                     cursor - it is what makes this a
+                    //                                     page fetch and not a full-list load.
+                    //   DueDate >= varDueFromUtc          delegable ('ge', DueDate is indexed).
+                    //   DueDate < varDueToUtc             delegable ('lt', DueDate is indexed).
+                    //   StartsWith(DocumentID, ...)       delegable ('startswith', DocumentID
+                    //                                     is an indexed Text column).
+                    //   StartsWith(DocumentName, ...)     delegable ('startswith'). DocumentName
+                    //                                     is NOT indexed: delegation still
+                    //                                     applies, but see README for the
+                    //                                     5000-item view-threshold caveat.
+                    //   eCTDModule.Value = ...            delegable ('eq' on an indexed
+                    //                                     single-select Choice column).
+                    //   Status.Value = ...                delegable ('eq' on an indexed
+                    //                                     single-select Choice column).
+                    //   OwnerEmailText = ...              delegable ('eq' on an indexed Text
+                    //                                     column). This is the contract v2.0.0
+                    //                                     shadow of the Owner PERSON column,
+                    //                                     which SharePoint delegates under NO
+                    //                                     operator. Filtering the Person column
+                    //                                     client-side meant "my documents"
+                    //                                     searched only the page already
+                    //                                     fetched, so an owner whose rows sat
+                    //                                     past the cursor saw nothing (R-H6).
+                    //   Sort(..., ID)                     delegable.
+                    // Search() and 'in' are not delegable for SharePoint and are not used.
+                    // The three optional filters appear as eight explicit variants so that
+                    // no predicate ever mixes a column comparison with a variable-only test.
+                    //
+                    // NOTE: OwnerEmailText is written by the flows, not by this
+                    // app, so a just-reassigned document can take one flow cycle
+                    // to appear under its new owner. It is a filter index, never
+                    // the source of truth - Owner is.
+                    Set(varRegistryLoading, true);
+
+                    ClearCollect(
+                        colRegistryTemp,
+                        ForAll(
+                            FirstN(
+                                Sort(
+                                    If(
+                                        !IsBlank(varFilterModule) && !IsBlank(varFilterStatus) && Len(varFilterOwnerEmail) > 0,
+                                        Filter(
+                                            DocumentRegistry,
+                                            ID > varRegistryCursor,
+                                            DueDate >= varDueFromUtc,
+                                            DueDate < varDueToUtc,
+                                            StartsWith(DocumentID, varSearchText)
+                                                || StartsWith(DocumentName, varSearchText),
+                                            eCTDModule.Value = varFilterModule,
+                                            Status.Value = varFilterStatus,
+                                            OwnerEmailText = varFilterOwnerEmail
+                                        ),
+                                        !IsBlank(varFilterModule) && !IsBlank(varFilterStatus),
+                                        Filter(
+                                            DocumentRegistry,
+                                            ID > varRegistryCursor,
+                                            DueDate >= varDueFromUtc,
+                                            DueDate < varDueToUtc,
+                                            StartsWith(DocumentID, varSearchText)
+                                                || StartsWith(DocumentName, varSearchText),
+                                            eCTDModule.Value = varFilterModule,
+                                            Status.Value = varFilterStatus
+                                        ),
+                                        !IsBlank(varFilterModule) && Len(varFilterOwnerEmail) > 0,
+                                        Filter(
+                                            DocumentRegistry,
+                                            ID > varRegistryCursor,
+                                            DueDate >= varDueFromUtc,
+                                            DueDate < varDueToUtc,
+                                            StartsWith(DocumentID, varSearchText)
+                                                || StartsWith(DocumentName, varSearchText),
+                                            eCTDModule.Value = varFilterModule,
+                                            OwnerEmailText = varFilterOwnerEmail
+                                        ),
+                                        !IsBlank(varFilterStatus) && Len(varFilterOwnerEmail) > 0,
+                                        Filter(
+                                            DocumentRegistry,
+                                            ID > varRegistryCursor,
+                                            DueDate >= varDueFromUtc,
+                                            DueDate < varDueToUtc,
+                                            StartsWith(DocumentID, varSearchText)
+                                                || StartsWith(DocumentName, varSearchText),
+                                            Status.Value = varFilterStatus,
+                                            OwnerEmailText = varFilterOwnerEmail
+                                        ),
+                                        !IsBlank(varFilterModule),
+                                        Filter(
+                                            DocumentRegistry,
+                                            ID > varRegistryCursor,
+                                            DueDate >= varDueFromUtc,
+                                            DueDate < varDueToUtc,
+                                            StartsWith(DocumentID, varSearchText)
+                                                || StartsWith(DocumentName, varSearchText),
+                                            eCTDModule.Value = varFilterModule
+                                        ),
+                                        !IsBlank(varFilterStatus),
+                                        Filter(
+                                            DocumentRegistry,
+                                            ID > varRegistryCursor,
+                                            DueDate >= varDueFromUtc,
+                                            DueDate < varDueToUtc,
+                                            StartsWith(DocumentID, varSearchText)
+                                                || StartsWith(DocumentName, varSearchText),
+                                            Status.Value = varFilterStatus
+                                        ),
+                                        Len(varFilterOwnerEmail) > 0,
+                                        Filter(
+                                            DocumentRegistry,
+                                            ID > varRegistryCursor,
+                                            DueDate >= varDueFromUtc,
+                                            DueDate < varDueToUtc,
+                                            StartsWith(DocumentID, varSearchText)
+                                                || StartsWith(DocumentName, varSearchText),
+                                            OwnerEmailText = varFilterOwnerEmail
+                                        ),
+                                        Filter(
+                                            DocumentRegistry,
+                                            ID > varRegistryCursor,
+                                            DueDate >= varDueFromUtc,
+                                            DueDate < varDueToUtc,
+                                            StartsWith(DocumentID, varSearchText)
+                                                || StartsWith(DocumentName, varSearchText)
+                                        )
+                                    ),
+                                    ID,
+                                    SortOrder.Ascending
+                                ),
+                                varRegistryPageSize
+                            ) As d,
+                            {
+                                ID: d.ID,
+                                DocumentID: d.DocumentID,
+                                DocumentName: d.DocumentName,
+                                Section: d.Section,
+                                ModuleName: d.eCTDModule.Value,
+                                StatusName: d.Status.Value,
+                                DueDay: SpDay(d.DueDate),
+                                ReviewDueDay: SpDay(d.ReviewDueDate),
+                                ApprovalDay: SpDay(d.ApprovalDate),
+                                TargetDay: SpDay(d.SubmissionTargetDate),
+                                OwnerName: d.Owner.DisplayName,
+                                OwnerEmail: Lower(Coalesce(d.Owner.Email, "")),
+                                ReviewerName: d.Reviewer.DisplayName,
+                                ReviewerEmail: Lower(Coalesce(d.Reviewer.Email, "")),
+                                DocVersion: d.DocVersion,
+                                DocumentLink: d.SharePointDocumentLink,
+                                EscalationLevel: d.EscalationLevel
+                            }
+                        )
+                    );
+
+                    Collect(colRegistryPage, colRegistryTemp);
+
+                    // A short page means the server has nothing left to give.
+                    Set(varRegistryHasMore, CountRows(colRegistryTemp) = varRegistryPageSize);
+                    Set(varRegistryCursor, Coalesce(Max(colRegistryTemp, ID), varRegistryCursor));
+                    Clear(colRegistryTemp);
+                    Set(varRegistryLoading, false)
+
+        # ------------------------------------------------------------------
+        # Detail panel. Two tabs so that adding the editable fields did not
+        # push the comment thread off a 640px viewport:
+        #   "status"  - read-only summary, the status move, the comment thread
+        #   "details" - the editable Reviewer / Review due / Due / Owner fields
+        #
+        # WHY THE EDITABLE FIELDS EXIST (R-H7). Until now no screen in this app
+        # wrote Reviewer, ReviewDueDate, DueDate, Owner, DocumentName or
+        # SharePointDocumentLink, and there was no create form at all. The
+        # contract's reviewDueDatePresent guard requires a Review Due Date that
+        # is not in the past, so once a review cycle's date had passed, a
+        # document that came back through Rejected -> Draft could never re-enter
+        # In Review through the app: the only legal next move failed a guard
+        # nothing could satisfy. Rework was a dead end.
+        # ------------------------------------------------------------------
+        - detailPanel As groupContainer.manualLayoutContainer:
+            Properties:
+                X: =988
+                Y: =60
+                Width: =Parent.Width - 1012
+                Height: =Parent.Height - 84
+                Visible: |-
+                    =varShowDetail && !varShowCreate && !IsBlank(varSelectedDocID)
+                Fill: =nfColorSurface
+                BorderColor: =nfColorBorder
+                BorderThickness: =1
+            Children:
+                - detailTitle As label:
+                    Properties:
+                        X: =16
+                        Y: =12
+                        Width: =Parent.Width - 60
+                        Height: =40
+                        Size: =13
+                        FontWeight: =FontWeight.Semibold
+                        Color: =nfColorTextPrimary
+                        Text: =galRegistry.Selected.DocumentName
+
+                - detailClose As icon:
+                    Properties:
+                        Icon: =Icon.Cancel
+                        X: =Parent.Width - 40
+                        Y: =14
+                        Width: =24
+                        Height: =24
+                        Color: =nfColorTextSecondary
+                        OnSelect: =Set(varShowDetail, false)
+                        AccessibleLabel: ="Close detail panel"
+
+                - cmpDetailStatus As StatusBadge:
+                    Properties:
+                        X: =16
+                        Y: =56
+                        Width: =104
+                        Height: =26
+                        Status: =galRegistry.Selected.StatusName
+
+                - btnTabStatus As button:
+                    Properties:
+                        X: =128
+                        Y: =56
+                        Width: =96
+                        Height: =26
+                        Text: ="Status"
+                        Size: =9
+                        Fill: |-
+                            =If(varDetailTab = "details", RGBA(255, 255, 255, 1), nfColorBrand)
+                        Color: |-
+                            =If(varDetailTab = "details", nfColorTextPrimary, nfColorOnAccent)
+                        BorderColor: =nfColorBorder
+                        BorderThickness: =1
+                        OnSelect: =Set(varDetailTab, "status")
+
+                - btnTabDetails As button:
+                    Properties:
+                        X: =230
+                        Y: =56
+                        Width: =96
+                        Height: =26
+                        Text: ="Details"
+                        Size: =9
+                        Fill: |-
+                            =If(varDetailTab = "details", nfColorBrand, RGBA(255, 255, 255, 1))
+                        Color: |-
+                            =If(varDetailTab = "details", nfColorOnAccent, nfColorTextPrimary)
+                        BorderColor: =nfColorBorder
+                        BorderThickness: =1
+                        OnSelect: =Set(varDetailTab, "details")
+
+                # ---- tab 1: read-only summary, status move, comments -------
+                - detailMeta As label:
+                    Properties:
+                        X: =16
+                        Y: =92
+                        Width: =Parent.Width - 32
+                        Height: =160
+                        Size: =10
+                        Color: =nfColorTextPrimary
+                        Visible: =varDetailTab <> "details"
+                        Text: |-
+                            ="Document ID: " & galRegistry.Selected.DocumentID & Char(10)
+                            & "Module: " & galRegistry.Selected.ModuleName & Char(10)
+                            & "Section: " & Coalesce(galRegistry.Selected.Section, "-") & Char(10)
+                            & "Owner: " & Coalesce(galRegistry.Selected.OwnerName, "Unassigned") & Char(10)
+                            & "Reviewer: " & Coalesce(galRegistry.Selected.ReviewerName, "Unassigned") & Char(10)
+                            & "Due date: " & If(IsBlank(galRegistry.Selected.DueDay), "-", Text(galRegistry.Selected.DueDay, "[$-en-US]yyyy-mm-dd")) & Char(10)
+                            & "Review due: " & If(IsBlank(galRegistry.Selected.ReviewDueDay), "-", Text(galRegistry.Selected.ReviewDueDay, "[$-en-US]yyyy-mm-dd")) & Char(10)
+                            & "Approved on: " & If(IsBlank(galRegistry.Selected.ApprovalDay), "-", Text(galRegistry.Selected.ApprovalDay, "[$-en-US]yyyy-mm-dd")) & Char(10)
+                            & "Submission target: " & If(IsBlank(galRegistry.Selected.TargetDay), "programme default", Text(galRegistry.Selected.TargetDay, "[$-en-US]yyyy-mm-dd")) & Char(10)
+                            & "Document version: " & Coalesce(galRegistry.Selected.DocVersion, "-") & Char(10)
+                            & "Escalation level: " & Coalesce(galRegistry.Selected.EscalationLevel, 0)
+
+                - detailLink As button:
+                    Properties:
+                        X: =16
+                        Y: =254
+                        Width: =Parent.Width - 32
+                        Height: =32
+                        Text: ="Open document in SharePoint"
+                        Visible: =varDetailTab <> "details"
+                        Fill: =nfColorSurfaceAlt
+                        Color: =nfColorBrand
+                        BorderColor: =nfColorBorder
+                        BorderThickness: =1
+                        DisplayMode: |-
+                            =// Only follow a link whose scheme the contract allows.
+                            // contract.guardDefinitions.documentLinkPresent lists
+                            // http, https and the Office protocol handlers; anything
+                            // else is not a SharePoint document link.
+                            If(
+                                IsAllowedDocumentLink(galRegistry.Selected.DocumentLink),
+                                DisplayMode.Edit,
+                                DisplayMode.Disabled
+                            )
+                        OnSelect: |-
+                            =Launch(galRegistry.Selected.DocumentLink, {}, LaunchTarget.New)
+
+                # ---- status transition -----------------------------------
+                - lblStatusHeading As label:
+                    Properties:
+                        X: =16
+                        Y: =294
+                        Width: =Parent.Width - 32
+                        Height: =20
+                        Size: =11
+                        FontWeight: =FontWeight.Semibold
+                        Color: =nfColorTextPrimary
+                        Visible: =varDetailTab <> "details"
+                        Text: ="Change status"
+
+                - drpTargetStatus As dropdown:
+                    Properties:
+                        X: =16
+                        Y: =316
+                        Width: =Parent.Width - 32
+                        Height: =34
+                        Value: ="StatusName"
+                        AllowEmptySelection: =true
+                        SelectMultiple: =false
+                        Visible: =varDetailTab <> "details"
+                        AccessibleLabel: ="Target status"
+                        Items: |-
+                            =// Only transitions that exist in the contract AND that this
+                            // role is allowed to perform are offered. The guards are
+                            // still re-evaluated on apply - this list is convenience,
+                            // not enforcement.
+                            Sort(
+                                ForAll(
+                                    Filter(
+                                        nfTransitions,
+                                        FromStatus = galRegistry.Selected.StatusName,
+                                        !IsBlank(Find("|" & varUserRole & "|", AllowedRoles))
+                                    ) As t,
+                                    { StatusName: t.ToStatus }
+                                ),
+                                StatusName,
+                                SortOrder.Ascending
+                            )
+
+                - txtStatusNote As text:
+                    Properties:
+                        X: =16
+                        Y: =354
+                        Width: =Parent.Width - 32
+                        Height: =56
+                        Mode: =TextMode.MultiLine
+                        Visible: =varDetailTab <> "details"
+                        HintText: ="Reviewer comments (required to reject)"
+                        BorderColor: =nfColorBorder
+                        AccessibleLabel: ="Reviewer comments for this status change"
+
+                - lblGuardPreview As label:
+                    Properties:
+                        X: =16
+                        Y: =412
+                        Width: =Parent.Width - 32
+                        Height: =44
+                        Size: =9
+                        Color: =nfColorDanger
+                        Visible: =varDetailTab <> "details"
+                        Text: |-
+                            =// txtStatusNote.Text is the comment being supplied WITH
+                            // this move. contract.guardDefinitions
+                            // .reviewerCommentsPresent is explicit that comments
+                            // inherited from an earlier review cycle do not satisfy
+                            // the guard, so nothing read back off the document or off
+                            // a previous assignment is ever passed here.
+                            If(
+                                IsBlank(drpTargetStatus.Selected.StatusName),
+                                "",
+                                TransitionBlockReason(
+                                    galRegistry.Selected.StatusName,
+                                    drpTargetStatus.Selected.StatusName,
+                                    varUserRole,
+                                    galRegistry.Selected.OwnerEmail,
+                                    galRegistry.Selected.ReviewerEmail,
+                                    galRegistry.Selected.ReviewDueDay,
+                                    varTodayDay,
+                                    galRegistry.Selected.DocumentLink,
+                                    LookUp(colScorecard, ID = varSelectedDocID, LatestReviewApproved),
+                                    txtStatusNote.Text
+                                )
+                            )
+
+                - btnApplyStatus As button:
+                    Properties:
+                        X: =16
+                        Y: =460
+                        Width: =Parent.Width - 32
+                        Height: =34
+                        Text: ="Apply status change"
+                        Fill: =nfColorBrand
+                        Color: =nfColorOnAccent
+                        HoverFill: =nfColorBrandDark
+                        BorderThickness: =0
+                        Visible: =varDetailTab <> "details"
+                        DisplayMode: |-
+                            =If(
+                                IsBlank(drpTargetStatus.Selected.StatusName),
+                                DisplayMode.Disabled,
+                                DisplayMode.Edit
+                            )
+                        OnSelect: |-
+                            =// Single shared rule: TransitionBlockReason is the only
+                            // place the status machine, the role table and the guards
+                            // are evaluated. Registry and Review both call it.
+                            With(
+                                {
+                                    doc: galRegistry.Selected,
+                                    target: drpTargetStatus.Selected.StatusName,
+                                    approved: LookUp(colScorecard, ID = varSelectedDocID, LatestReviewApproved)
+                                },
+                                With(
+                                    {
+                                        reason:
+                                            TransitionBlockReason(
+                                                doc.StatusName,
+                                                target,
+                                                varUserRole,
+                                                doc.OwnerEmail,
+                                                doc.ReviewerEmail,
+                                                doc.ReviewDueDay,
+                                                varTodayDay,
+                                                doc.DocumentLink,
+                                                approved,
+                                                txtStatusNote.Text
+                                            ),
+                                        note: Trim(Coalesce(txtStatusNote.Text, ""))
+                                    },
+                                    If(
+                                        Len(reason) > 0,
+                                        Notify(reason, NotificationType.Error, 8000),
+                                        With(
+                                            { rec: LookUp(DocumentRegistry, ID = doc.ID) },
+                                            IfError(
+                                                // Two spellings of the same write. The
+                                                // Comments key is OMITTED ENTIRELY when
+                                                // there is no note, rather than being set
+                                                // to the value it already holds: an
+                                                // append-only column APPENDS whatever it
+                                                // is given, so re-sending the unchanged
+                                                // history created a new item version
+                                                // duplicating the whole thread on every
+                                                // status change (R-M6). When there IS a
+                                                // note, only the new entry is written -
+                                                // never the history plus the entry - so
+                                                // two people appending at the same time
+                                                // can no longer lose each other's text
+                                                // through a read-modify-write with no
+                                                // ETag.
+                                                If(
+                                                    Len(note) = 0,
+                                                    Patch(
+                                                        DocumentRegistry,
+                                                        rec,
+                                                        {
+                                                            Status: { Value: target },
+                                                            // contract: ApprovalDate is set on
+                                                            // Approved, preserved through
+                                                            // Submitted, and cleared whenever a
+                                                            // document leaves an approved state.
+                                                            // DayOnly(Now()) is evaluated HERE,
+                                                            // at the moment of the write: a
+                                                            // Teams session left open since
+                                                            // Friday must not stamp Friday into
+                                                            // a regulated record (R-M3).
+                                                            ApprovalDate:
+                                                                Switch(
+                                                                    target,
+                                                                    "Approved", DayOnly(Now()),
+                                                                    "Submitted", rec.ApprovalDate,
+                                                                    Blank()
+                                                                ),
+                                                            // contract.statusMachine
+                                                            // .escalationResetStatuses: reset on
+                                                            // ANY ready status, not only the
+                                                            // terminal one. Resetting only on
+                                                            // Submitted let a document that had
+                                                            // ever been overdue keep its tier
+                                                            // through approval, so its next
+                                                            // overdue episode skipped the tier-1
+                                                            // owner reminder and opened at the
+                                                            // Regulatory Director - and a
+                                                            // reopened tier-3 document could
+                                                            // never notify again at all (R-C1).
+                                                            EscalationLevel:
+                                                                If(
+                                                                    ResetsEscalationLevel(target),
+                                                                    0,
+                                                                    rec.EscalationLevel
+                                                                )
+                                                        }
+                                                    ),
+                                                    Patch(
+                                                        DocumentRegistry,
+                                                        rec,
+                                                        {
+                                                            Status: { Value: target },
+                                                            ApprovalDate:
+                                                                Switch(
+                                                                    target,
+                                                                    "Approved", DayOnly(Now()),
+                                                                    "Submitted", rec.ApprovalDate,
+                                                                    Blank()
+                                                                ),
+                                                            EscalationLevel:
+                                                                If(
+                                                                    ResetsEscalationLevel(target),
+                                                                    0,
+                                                                    rec.EscalationLevel
+                                                                ),
+                                                            // ONLY the new entry. SharePoint
+                                                            // appends it to the stored history.
+                                                            Comments:
+                                                                Text(Now(), DateTimeFormat.ShortDateTime24)
+                                                                & " - " & varUserName
+                                                                & " (" & doc.StatusName & " to " & target & "): "
+                                                                & note
+                                                        }
+                                                    )
+                                                );
+                                                // The Audit Logger flow writes the Audit Log
+                                                // row from the SharePoint item-modified
+                                                // trigger; the app never writes to AuditLog.
+                                                Notify("Status updated to " & target & ".", NotificationType.Success, 3000);
+                                                Set(varSelectedComments, LookUp(DocumentRegistry, ID = doc.ID).Comments);
+                                                Reset(txtStatusNote);
+                                                Reset(drpTargetStatus);
+                                                Clear(colRegistryPage);
+                                                Set(varRegistryCursor, 0);
+                                                Set(varRegistryHasMore, true);
+                                                Select(btnRegistryLoadMore),
+
+                                                Notify("Status not saved: " & FirstError.Message, NotificationType.Error, 8000)
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+
+                # ---- append-only comment thread --------------------------
+                - lblCommentsHeading As label:
+                    Properties:
+                        X: =16
+                        Y: =502
+                        Width: =Parent.Width - 32
+                        Height: =20
+                        Size: =11
+                        FontWeight: =FontWeight.Semibold
+                        Color: =nfColorTextPrimary
+                        Visible: =varDetailTab <> "details"
+                        Text: ="Comment thread (append only)"
+
+                - htmlComments As htmlViewer:
+                    Properties:
+                        X: =16
+                        Y: =524
+                        Width: =Parent.Width - 32
+                        # Max() keeps the height positive on a short viewport;
+                        # a negative Height is a runtime error, not a clamp.
+                        Height: =Max(60, Parent.Height - 628)
+                        Visible: =varDetailTab <> "details"
+                        HtmlText: |-
+                            =// varSelectedComments is read straight from SharePoint when a
+                            // row is selected and again after every append, so the panel
+                            // always shows the stored value rather than a local guess.
+                            "<div style='font-family:Segoe UI,Segoe,Arial,sans-serif;font-size:12px;line-height:1.45;color:"
+                            & nfHexTextPrimary
+                            & ";white-space:pre-wrap;word-break:break-word;'>"
+                            & HtmlEscape(
+                                If(
+                                    Len(Trim(Coalesce(varSelectedComments, ""))) = 0,
+                                    "No comments yet.",
+                                    varSelectedComments
+                                )
+                            )
+                            & "</div>"
+
+                - txtNewComment As text:
+                    Properties:
+                        X: =16
+                        Y: =Parent.Height - 100
+                        Width: =Parent.Width - 32
+                        Height: =56
+                        Mode: =TextMode.MultiLine
+                        Visible: =varDetailTab <> "details"
+                        HintText: ="Add a comment"
+                        BorderColor: =nfColorBorder
+                        AccessibleLabel: ="New comment"
+
+                - btnAppendComment As button:
+                    Properties:
+                        X: =16
+                        Y: =Parent.Height - 38
+                        Width: =Parent.Width - 32
+                        Height: =32
+                        Text: ="Append comment"
+                        Fill: =nfColorSurfaceAlt
+                        Color: =nfColorBrand
+                        BorderColor: =nfColorBorder
+                        BorderThickness: =1
+                        Visible: =varDetailTab <> "details"
+                        OnSelect: |-
+                            =If(
+                                Len(Trim(Coalesce(txtNewComment.Text, ""))) = 0,
+                                Notify("Type a comment before appending.", NotificationType.Warning, 3000),
+                                IfError(
+                                    // APPEND ONLY, and only the new entry. The old code
+                                    // read the whole thread and wrote it back with the
+                                    // entry concatenated onto it. That is a
+                                    // read-modify-write with no ETag: two people
+                                    // appending between the same read and write silently
+                                    // lost one of the two comments. SharePoint's
+                                    // append-only column does the concatenation itself,
+                                    // atomically, on the server (R-M6).
+                                    Patch(
+                                        DocumentRegistry,
+                                        LookUp(DocumentRegistry, ID = varSelectedDocID),
+                                        {
+                                            Comments:
+                                                Text(Now(), DateTimeFormat.ShortDateTime24)
+                                                & " - " & varUserName & ": "
+                                                & Trim(txtNewComment.Text)
+                                        }
+                                    );
+                                    Set(varSelectedComments, LookUp(DocumentRegistry, ID = varSelectedDocID).Comments);
+                                    Reset(txtNewComment);
+                                    Notify("Comment appended.", NotificationType.Success, 3000),
+
+                                    Notify("Comment not saved: " & FirstError.Message, NotificationType.Error, 8000)
+                                )
+                            )
+
+                # ---- tab 2: the editable assignment fields -----------------
+                - lblEditHeading As label:
+                    Properties:
+                        X: =16
+                        Y: =92
+                        Width: =Parent.Width - 32
+                        Height: =20
+                        Size: =11
+                        FontWeight: =FontWeight.Semibold
+                        Color: =nfColorTextPrimary
+                        Visible: =varDetailTab = "details"
+                        Text: ="Assignment and dates"
+
+                - lblEditRoleNote As label:
+                    Properties:
+                        X: =16
+                        Y: =112
+                        Width: =Parent.Width - 32
+                        Height: =32
+                        Size: =8
+                        Color: =nfColorTextSecondary
+                        Visible: =varDetailTab = "details"
+                        Text: |-
+                            =If(
+                                !RoleCanEditRegistry(varUserRole),
+                                "Your role has read-only access to the Document Registry, so these fields cannot be saved.",
+                                RoleCanReassignOwner(varUserRole),
+                                "Reviewer, review due date, due date and owner are editable for your role.",
+                                "Reviewer, review due date and due date are editable. Reassigning the owner needs a Regulatory Director or IT Admin."
+                            )
+
+                - lblOwnerCaption As label:
+                    Properties:
+                        X: =16
+                        Y: =148
+                        Width: =Parent.Width - 32
+                        Height: =18
+                        Size: =9
+                        Color: =nfColorTextSecondary
+                        Visible: =varDetailTab = "details"
+                        Text: ="Owner"
+
+                - txtOwnerSearch As text:
+                    Properties:
+                        X: =16
+                        Y: =166
+                        Width: =Parent.Width - 32
+                        Height: =30
+                        Visible: |-
+                            =varDetailTab = "details" && RoleCanReassignOwner(varUserRole)
+                        HintText: ="Search people to change the owner"
+                        BorderColor: =nfColorBorder
+                        AccessibleLabel: ="Search for a new owner by name or email"
+
+                - cboEditOwner As combobox:
+                    Properties:
+                        X: =16
+                        Y: =198
+                        Width: =Parent.Width - 32
+                        Height: =34
+                        IsSearchable: =false
+                        SelectMultiple: =false
+                        Visible: =varDetailTab = "details"
+                        DisplayMode: |-
+                            =If(RoleCanReassignOwner(varUserRole), DisplayMode.Edit, DisplayMode.View)
+                        AccessibleLabel: ="Owner"
+                        DisplayFields: ="[\"DisplayName\",\"Mail\"]"
+                        SearchFields: ="[\"DisplayName\",\"Mail\"]"
+                        Items: |-
+                            =// The directory query is driven by a SEPARATE search box
+                            // rather than by this control's own SearchText, so no
+                            // control's Items depends on the control itself. One query
+                            // per typed term, capped at 15 rows.
+                            If(
+                                Len(Trim(Coalesce(txtOwnerSearch.Text, ""))) < 2,
+                                Office365Users.SearchUser({ searchTerm: varUserEmail, top: 1 }),
+                                Office365Users.SearchUser({ searchTerm: Trim(txtOwnerSearch.Text), top: 15 })
+                            )
+                        DefaultSelectedItems: |-
+                            =// Type-consistent: an empty table rather than Blank(), so
+                            // the property never changes shape between selections.
+                            Filter(
+                                Table(
+                                    {
+                                        DisplayName: Coalesce(galRegistry.Selected.OwnerName, ""),
+                                        Mail: Coalesce(galRegistry.Selected.OwnerEmail, "")
+                                    }
+                                ),
+                                Len(Coalesce(Mail, "")) > 0
+                            )
+
+                - lblReviewerCaption As label:
+                    Properties:
+                        X: =16
+                        Y: =242
+                        Width: =Parent.Width - 32
+                        Height: =18
+                        Size: =9
+                        Color: =nfColorTextSecondary
+                        Visible: =varDetailTab = "details"
+                        Text: ="Reviewer"
+
+                - txtReviewerSearch As text:
+                    Properties:
+                        X: =16
+                        Y: =260
+                        Width: =Parent.Width - 32
+                        Height: =30
+                        Visible: =varDetailTab = "details"
+                        HintText: ="Search people to set the reviewer"
+                        BorderColor: =nfColorBorder
+                        AccessibleLabel: ="Search for a reviewer by name or email"
+
+                - cboEditReviewer As combobox:
+                    Properties:
+                        X: =16
+                        Y: =292
+                        Width: =Parent.Width - 32
+                        Height: =34
+                        IsSearchable: =false
+                        SelectMultiple: =false
+                        Visible: =varDetailTab = "details"
+                        DisplayMode: |-
+                            =If(RoleCanEditRegistry(varUserRole), DisplayMode.Edit, DisplayMode.View)
+                        AccessibleLabel: ="Reviewer"
+                        DisplayFields: ="[\"DisplayName\",\"Mail\"]"
+                        SearchFields: ="[\"DisplayName\",\"Mail\"]"
+                        Items: |-
+                            =If(
+                                Len(Trim(Coalesce(txtReviewerSearch.Text, ""))) < 2,
+                                Office365Users.SearchUser({ searchTerm: varUserEmail, top: 1 }),
+                                Office365Users.SearchUser({ searchTerm: Trim(txtReviewerSearch.Text), top: 15 })
+                            )
+                        DefaultSelectedItems: |-
+                            =Filter(
+                                Table(
+                                    {
+                                        DisplayName: Coalesce(galRegistry.Selected.ReviewerName, ""),
+                                        Mail: Coalesce(galRegistry.Selected.ReviewerEmail, "")
+                                    }
+                                ),
+                                Len(Coalesce(Mail, "")) > 0
+                            )
+
+                - lblDueCaption As label:
+                    Properties:
+                        X: =16
+                        Y: =336
+                        Width: =150
+                        Height: =18
+                        Size: =9
+                        Color: =nfColorTextSecondary
+                        Visible: =varDetailTab = "details"
+                        Text: ="Due date"
+
+                - lblReviewDueCaption As label:
+                    Properties:
+                        X: =176
+                        Y: =336
+                        Width: =150
+                        Height: =18
+                        Size: =9
+                        Color: =nfColorTextSecondary
+                        Visible: =varDetailTab = "details"
+                        Text: ="Review due date"
+
+                - dpEditDue As datepicker:
+                    Properties:
+                        X: =16
+                        Y: =354
+                        Width: =152
+                        Height: =34
+                        Visible: =varDetailTab = "details"
+                        DisplayMode: |-
+                            =If(RoleCanEditRegistry(varUserRole), DisplayMode.Edit, DisplayMode.View)
+                        DefaultDate: =galRegistry.Selected.DueDay
+                        BorderColor: =nfColorBorder
+                        AccessibleLabel: ="Due date"
+
+                - dpEditReviewDue As datepicker:
+                    Properties:
+                        X: =176
+                        Y: =354
+                        Width: =152
+                        Height: =34
+                        Visible: =varDetailTab = "details"
+                        DisplayMode: |-
+                            =If(RoleCanEditRegistry(varUserRole), DisplayMode.Edit, DisplayMode.View)
+                        DefaultDate: =galRegistry.Selected.ReviewDueDay
+                        BorderColor: =nfColorBorder
+                        AccessibleLabel: ="Review due date"
+
+                - lblEditWarning As label:
+                    Properties:
+                        X: =16
+                        Y: =396
+                        Width: =Parent.Width - 32
+                        Height: =60
+                        Size: =9
+                        Color: =nfColorDanger
+                        Visible: =varDetailTab = "details"
+                        Text: |-
+                            =// Pre-flight for the two guards this panel exists to let a
+                            // user satisfy, so the reason shows up while the fields are
+                            // on screen rather than later on the status move.
+                            With(
+                                {
+                                    newOwner: Lower(Trim(Coalesce(cboEditOwner.Selected.Mail, ""))),
+                                    newReviewer: Lower(Trim(Coalesce(cboEditReviewer.Selected.Mail, "")))
+                                },
+                                If(
+                                    Len(newReviewer) > 0 && Len(newOwner) > 0 && newReviewer = newOwner,
+                                    "Guard reviewerIsNotOwner: the reviewer must not be the owner. An author may not review their own document.",
+                                    !IsBlank(dpEditReviewDue.SelectedDate) && DayOnly(dpEditReviewDue.SelectedDate) < varTodayDay,
+                                    "Guard reviewDueDatePresent: a review due date in the past will block the move to In Review. Choose today or later.",
+                                    ""
+                                )
+                            )
+
+                - btnSaveDetails As button:
+                    Properties:
+                        X: =16
+                        Y: =462
+                        Width: =Parent.Width - 32
+                        Height: =34
+                        Text: ="Save assignment and dates"
+                        Fill: =nfColorBrand
+                        Color: =nfColorOnAccent
+                        HoverFill: =nfColorBrandDark
+                        BorderThickness: =0
+                        Visible: =varDetailTab = "details"
+                        DisplayMode: |-
+                            =If(
+                                RoleCanEditRegistry(varUserRole)
+                                    && !IsBlank(varSelectedDocID)
+                                    && !IsBlank(dpEditDue.SelectedDate)
+                                    && Len(Trim(Coalesce(cboEditReviewer.Selected.Mail, ""))) > 0,
+                                DisplayMode.Edit,
+                                DisplayMode.Disabled
+                            )
+                        OnSelect: |-
+                            =With(
+                                {
+                                    doc: galRegistry.Selected,
+                                    newOwnerEmail: Lower(Trim(Coalesce(cboEditOwner.Selected.Mail, ""))),
+                                    newOwnerName: Coalesce(cboEditOwner.Selected.DisplayName, ""),
+                                    newReviewerEmail: Lower(Trim(Coalesce(cboEditReviewer.Selected.Mail, ""))),
+                                    newReviewerName: Coalesce(cboEditReviewer.Selected.DisplayName, ""),
+                                    mayReassign: RoleCanReassignOwner(varUserRole)
+                                },
+                                If(
+                                    // The contract guard is enforced on the transition,
+                                    // but refusing the save is the honest place to say
+                                    // it: writing a self-review and only failing later,
+                                    // on a different screen, is how segregation of
+                                    // duties gets worked around by accident.
+                                    Len(newReviewerEmail) > 0
+                                        && newReviewerEmail = If(mayReassign && Len(newOwnerEmail) > 0, newOwnerEmail, Lower(Coalesce(doc.OwnerEmail, ""))),
+                                    Notify("Not saved. The Reviewer must not be the document Owner (contract guard reviewerIsNotOwner).", NotificationType.Error, 8000),
+
+                                    IfError(
+                                        If(
+                                            mayReassign && Len(newOwnerEmail) > 0,
+                                            Patch(
+                                                DocumentRegistry,
+                                                LookUp(DocumentRegistry, ID = doc.ID),
+                                                {
+                                                    DueDate: dpEditDue.SelectedDate,
+                                                    ReviewDueDate: dpEditReviewDue.SelectedDate,
+                                                    Reviewer: {
+                                                        '@odata.type': "#Microsoft.Azure.Connectors.SharePoint.SPListExpandedUser",
+                                                        Claims: "i:0#.f|membership|" & newReviewerEmail,
+                                                        DisplayName: newReviewerName,
+                                                        Email: newReviewerEmail,
+                                                        Department: "",
+                                                        JobTitle: "",
+                                                        Picture: ""
+                                                    },
+                                                    Owner: {
+                                                        '@odata.type': "#Microsoft.Azure.Connectors.SharePoint.SPListExpandedUser",
+                                                        Claims: "i:0#.f|membership|" & newOwnerEmail,
+                                                        DisplayName: newOwnerName,
+                                                        Email: newOwnerEmail,
+                                                        Department: "",
+                                                        JobTitle: "",
+                                                        Picture: ""
+                                                    }
+                                                }
+                                            ),
+                                            Patch(
+                                                DocumentRegistry,
+                                                LookUp(DocumentRegistry, ID = doc.ID),
+                                                {
+                                                    DueDate: dpEditDue.SelectedDate,
+                                                    ReviewDueDate: dpEditReviewDue.SelectedDate,
+                                                    Reviewer: {
+                                                        '@odata.type': "#Microsoft.Azure.Connectors.SharePoint.SPListExpandedUser",
+                                                        Claims: "i:0#.f|membership|" & newReviewerEmail,
+                                                        DisplayName: newReviewerName,
+                                                        Email: newReviewerEmail,
+                                                        Department: "",
+                                                        JobTitle: "",
+                                                        Picture: ""
+                                                    }
+                                                }
+                                            )
+                                        );
+                                        // OwnerEmailText and ReviewerEmailText are NOT
+                                        // written here. Contract v2.0.0 makes the flows
+                                        // responsible for the shadow columns so there is
+                                        // exactly one writer, which means a just-changed
+                                        // reviewer can take one Audit Logger cycle to
+                                        // appear on their board. The Person column is
+                                        // authoritative immediately; the shadow is a
+                                        // filter index that catches up.
+                                        Notify("Assignment saved. The reviewer's board updates on the next flow cycle.", NotificationType.Success, 5000);
+                                        Clear(colRegistryPage);
+                                        Set(varRegistryCursor, 0);
+                                        Set(varRegistryHasMore, true);
+                                        Select(btnRegistryLoadMore),
+
+                                        Notify("Assignment not saved: " & FirstError.Message, NotificationType.Error, 8000)
+                                    )
+                                )
+                            )
+
+                - lblEditFootnote As label:
+                    Properties:
+                        X: =16
+                        Y: =500
+                        Width: =Parent.Width - 32
+                        Height: =54
+                        Size: =8
+                        Color: =nfColorTextSecondary
+                        Visible: =varDetailTab = "details"
+                        Text: |-
+                            ="Owner, Reviewer and Due Date are tracked fields: every change here is recorded by the Audit Logger flow. Review Due Date is not a tracked field and produces no audit row. Document name, module and the SharePoint link are set when the document is created; changing them afterwards is a records change and is deliberately not offered here."
+
+        # ------------------------------------------------------------------
+        # Create panel (R-H7). The contract says DocumentID is "auto-generated
+        # by Power Apps", and until now nothing generated it - there was no
+        # create form anywhere in the app, so engine/src/documentId.ts had no
+        # consumer and a new document could only be added by editing the
+        # SharePoint list directly, which bypasses every guard in this file.
+        # ------------------------------------------------------------------
+        - btnNewDocument As button:
+            Properties:
+                X: =988
+                Y: =20
+                Width: =Parent.Width - 1012
+                Height: =32
+                Text: |-
+                    =If(varShowCreate, "Cancel new document", "New document")
+                Size: =10
+                Fill: |-
+                    =If(varShowCreate, nfColorNeutral, nfColorBrand)
+                Color: =nfColorOnAccent
+                BorderThickness: =0
+                Visible: =RoleCanEditRegistry(varUserRole)
+                OnSelect: |-
+                    =Set(varShowCreate, !varShowCreate);
+                    If(
+                        varShowCreate,
+                        Set(varShowDetail, false);
+                        Reset(txtNewName);
+                        Reset(txtNewSection);
+                        Reset(txtNewLink);
+                        Reset(txtNewVersion);
+                        Reset(txtNewOwnerSearch);
+                        Reset(drpNewModule);
+                        Reset(dpNewDue);
+                        Reset(cboNewOwner);
+                        Select(btnComputeNextDocId)
+                    )
+
+        # Hidden worker: computes the next REG-YYYY-NNNN. Kept out of the
+        # create button so the create button can re-run it after a collision
+        # without any control referencing itself.
+        - btnComputeNextDocId As button:
+            Properties:
+                X: =-400
+                Y: =-400
+                Width: =1
+                Height: =1
+                Visible: =false
+                Text: ="Compute next document id"
+                OnSelect: |-
+                    =// contract.namingConventions.documentIdRegex
+                    // ^REG-(19|20)[0-9]{2}-[0-9]{4}$ - a four-digit sequence that
+                    // restarts each calendar year.
+                    //
+                    // DELEGATION: StartsWith on the indexed DocumentID column and a
+                    // descending Sort on the same indexed column are both delegable,
+                    // so this is "SELECT TOP 1 ... ORDER BY DocumentID DESC" on the
+                    // server. It never pulls the year's documents to the client, so
+                    // it cannot be wrong because of the data row limit. Because
+                    // DocumentID is fixed-width and zero-padded, its lexicographic
+                    // order IS its numeric order.
+                    Set(varNextDocumentYear, Text(Year(Now()), "[$-en-US]0000"));
+                    Set(
+                        varNextDocumentSeq,
+                        1
+                        + Coalesce(
+                            Value(
+                                Right(
+                                    Coalesce(
+                                        First(
+                                            Sort(
+                                                Filter(
+                                                    DocumentRegistry,
+                                                    StartsWith(DocumentID, "REG-" & varNextDocumentYear & "-")
+                                                ),
+                                                DocumentID,
+                                                SortOrder.Descending
+                                            )
+                                        ).DocumentID,
+                                        "REG-" & varNextDocumentYear & "-0000"
+                                    ),
+                                    4
+                                )
+                            ),
+                            0
+                        )
+                    );
+                    Set(
+                        varNextDocumentId,
+                        If(
+                            varNextDocumentSeq > nfDocumentIdMaxSequence,
+                            "",
+                            "REG-" & varNextDocumentYear & "-" & Text(varNextDocumentSeq, "[$-en-US]0000")
+                        )
+                    )
+
+        # Hidden worker: ONE attempt at the create write, so the retry loop
+        # above it does not have to repeat the record literal.
+        - btnCreateAttempt As button:
+            Properties:
+                X: =-400
+                Y: =-360
+                Width: =1
+                Height: =1
+                Visible: =false
+                Text: ="Create attempt"
+                OnSelect: |-
+                    =IfError(
+                        Patch(
+                            DocumentRegistry,
+                            Defaults(DocumentRegistry),
+                            {
+                                DocumentID: varNextDocumentId,
+                                DocumentName: Trim(txtNewName.Text),
+                                eCTDModule: { Value: drpNewModule.Selected.ModuleName },
+                                Section: Trim(txtNewSection.Text),
+                                // contract.statusMachine.initial
+                                Status: { Value: "Draft" },
+                                DueDate: dpNewDue.SelectedDate,
+                                DocVersion: Trim(txtNewVersion.Text),
+                                SharePointDocumentLink: Trim(txtNewLink.Text),
+                                EscalationLevel: 0,
+                                Owner: {
+                                    '@odata.type': "#Microsoft.Azure.Connectors.SharePoint.SPListExpandedUser",
+                                    Claims: "i:0#.f|membership|" & Lower(Coalesce(cboNewOwner.Selected.Mail, varUserEmail)),
+                                    DisplayName: Coalesce(cboNewOwner.Selected.DisplayName, varUserName),
+                                    Email: Lower(Coalesce(cboNewOwner.Selected.Mail, varUserEmail)),
+                                    Department: "",
+                                    JobTitle: "",
+                                    Picture: ""
+                                }
+                            }
+                        );
+                        Set(varCreateOk, true),
+
+                        Set(varCreateOk, false);
+                        Set(varCreateError, FirstError.Message)
+                    )
+
+        - createPanel As groupContainer.manualLayoutContainer:
+            Properties:
+                X: =988
+                Y: =60
+                Width: =Parent.Width - 1012
+                Height: =Parent.Height - 84
+                Visible: =varShowCreate
+                Fill: =nfColorSurface
+                BorderColor: =nfColorBorder
+                BorderThickness: =1
+            Children:
+                - createTitle As label:
+                    Properties:
+                        X: =16
+                        Y: =12
+                        Width: =Parent.Width - 32
+                        Height: =26
+                        Size: =13
+                        FontWeight: =FontWeight.Semibold
+                        Color: =nfColorTextPrimary
+                        Text: ="New document"
+
+                - createIdPreview As label:
+                    Properties:
+                        X: =16
+                        Y: =40
+                        Width: =Parent.Width - 32
+                        Height: =32
+                        Size: =9
+                        Color: =nfColorTextSecondary
+                        Text: |-
+                            =If(
+                                Len(varNextDocumentId) = 0,
+                                "The " & varNextDocumentYear & " sequence is exhausted (" & nfDocumentIdMaxSequence & " documents). A wider DocumentID format needs a contract change.",
+                                "Document ID will be " & varNextDocumentId & ". It is reserved at save time, not now."
+                            )
+
+                - txtNewName As text:
+                    Properties:
+                        X: =16
+                        Y: =76
+                        Width: =Parent.Width - 32
+                        Height: =32
+                        HintText: ="Document name"
+                        BorderColor: =nfColorBorder
+                        AccessibleLabel: ="Document name"
+
+                - drpNewModule As dropdown:
+                    Properties:
+                        X: =16
+                        Y: =116
+                        Width: =Parent.Width - 32
+                        Height: =34
+                        Items: =Sort(colModules, SortIndex, SortOrder.Ascending)
+                        Value: ="ModuleName"
+                        AllowEmptySelection: =false
+                        SelectMultiple: =false
+                        AccessibleLabel: ="eCTD module"
+
+                - txtNewSection As text:
+                    Properties:
+                        X: =16
+                        Y: =158
+                        Width: =Parent.Width - 32
+                        Height: =32
+                        HintText: ="Section, for example 3.2.P.1"
+                        BorderColor: =nfColorBorder
+                        AccessibleLabel: ="CTD section"
+
+                - txtNewOwnerSearch As text:
+                    Properties:
+                        X: =16
+                        Y: =198
+                        Width: =Parent.Width - 32
+                        Height: =30
+                        HintText: ="Search people to set the owner"
+                        BorderColor: =nfColorBorder
+                        AccessibleLabel: ="Search for an owner by name or email"
+
+                - cboNewOwner As combobox:
+                    Properties:
+                        X: =16
+                        Y: =230
+                        Width: =Parent.Width - 32
+                        Height: =34
+                        IsSearchable: =false
+                        SelectMultiple: =false
+                        AccessibleLabel: ="Owner"
+                        DisplayFields: ="[\"DisplayName\",\"Mail\"]"
+                        SearchFields: ="[\"DisplayName\",\"Mail\"]"
+                        Items: |-
+                            =If(
+                                Len(Trim(Coalesce(txtNewOwnerSearch.Text, ""))) < 2,
+                                Office365Users.SearchUser({ searchTerm: varUserEmail, top: 1 }),
+                                Office365Users.SearchUser({ searchTerm: Trim(txtNewOwnerSearch.Text), top: 15 })
+                            )
+                        DefaultSelectedItems: |-
+                            =// Defaults to the signed-in user, who is the owner in the
+                            // overwhelming majority of cases.
+                            Table({ DisplayName: varUserName, Mail: varUserEmail })
+
+                - dpNewDue As datepicker:
+                    Properties:
+                        X: =16
+                        Y: =274
+                        Width: =Parent.Width - 32
+                        Height: =34
+                        DefaultDate: =Blank()
+                        BorderColor: =nfColorBorder
+                        AccessibleLabel: ="Due date"
+
+                - txtNewLink As text:
+                    Properties:
+                        X: =16
+                        Y: =316
+                        Width: =Parent.Width - 32
+                        Height: =32
+                        HintText: ="https://contoso.sharepoint.com/sites/ReguFlow/..."
+                        BorderColor: =nfColorBorder
+                        AccessibleLabel: ="SharePoint document link"
+
+                - txtNewVersion As text:
+                    Properties:
+                        X: =16
+                        Y: =356
+                        Width: =Parent.Width - 32
+                        Height: =32
+                        HintText: ="Version, for example 0.1"
+                        BorderColor: =nfColorBorder
+                        AccessibleLabel: ="Document version"
+
+                - lblCreateWarning As label:
+                    Properties:
+                        X: =16
+                        Y: =394
+                        Width: =Parent.Width - 32
+                        Height: =60
+                        Size: =9
+                        Color: =nfColorDanger
+                        Text: |-
+                            =If(
+                                Len(Trim(Coalesce(txtNewName.Text, ""))) = 0,
+                                "A document name is required.",
+                                IsBlank(dpNewDue.SelectedDate),
+                                "A due date is required.",
+                                Len(Trim(Coalesce(txtNewLink.Text, ""))) = 0,
+                                "A SharePoint document link is required.",
+                                !IsAllowedDocumentLink(txtNewLink.Text),
+                                "The document link must start with http, https, ms-word, ms-excel or ms-powerpoint (contract guard documentLinkPresent).",
+                                Len(varNextDocumentId) = 0,
+                                "No document ID is available for this year.",
+                                ""
+                            )
+
+                - btnCreateDocument As button:
+                    Properties:
+                        X: =16
+                        Y: =460
+                        Width: =Parent.Width - 32
+                        Height: =34
+                        Text: ="Create document"
+                        Fill: =nfColorBrand
+                        Color: =nfColorOnAccent
+                        HoverFill: =nfColorBrandDark
+                        BorderThickness: =0
+                        DisplayMode: |-
+                            =If(
+                                RoleCanEditRegistry(varUserRole)
+                                    && Len(Trim(Coalesce(txtNewName.Text, ""))) > 0
+                                    && !IsBlank(dpNewDue.SelectedDate)
+                                    && IsAllowedDocumentLink(txtNewLink.Text)
+                                    && Len(varNextDocumentId) > 0,
+                                DisplayMode.Edit,
+                                DisplayMode.Disabled
+                            )
+                        OnSelect: |-
+                            =// COLLISION HANDLING. DocumentID enforces unique values in
+                            // SharePoint, so two people creating a document in the same
+                            // second compute the same next id and the loser's write is
+                            // rejected with a 400. Rather than swallow that, recompute
+                            // from the server - which now includes the winner's row -
+                            // and try again. Three attempts, each preceded by a
+                            // Refresh() so the recompute cannot be served from the
+                            // connector cache that produced the collision.
+                            //
+                            // The write itself lives in btnCreateAttempt so the record
+                            // literal exists once; nothing here selects itself.
+                            Set(varCreateOk, false);
+                            Set(varCreateError, "");
+
+                            Select(btnComputeNextDocId);
+                            Select(btnCreateAttempt);
+
+                            If(
+                                !varCreateOk,
+                                Refresh(DocumentRegistry);
+                                Select(btnComputeNextDocId);
+                                Select(btnCreateAttempt)
+                            );
+
+                            If(
+                                !varCreateOk,
+                                Refresh(DocumentRegistry);
+                                Select(btnComputeNextDocId);
+                                Select(btnCreateAttempt)
+                            );
+
+                            If(
+                                varCreateOk,
+                                Notify("Created " & varNextDocumentId & ".", NotificationType.Success, 5000);
+                                Set(varShowCreate, false);
+                                Clear(colRegistryPage);
+                                Set(varRegistryCursor, 0);
+                                Set(varRegistryHasMore, true);
+                                Select(btnRegistryLoadMore),
+
+                                Notify(
+                                    "Document not created after three attempts: " & varCreateError
+                                        & " If this was an ID collision, try again - the sequence has moved on.",
+                                    NotificationType.Error,
+                                    10000
+                                )
+                            )
+
+                - lblCreateNote As label:
+                    Properties:
+                        X: =16
+                        Y: =498
+                        Width: =Parent.Width - 32
+                        Height: =54
+                        Size: =8
+                        Color: =nfColorTextSecondary
+                        Text: |-
+                            ="The document is created in Draft, the contract's initial status, with escalation level 0 and no reviewer. Assign a reviewer and a review due date on the Details tab before moving it to In Review. The Audit Logger flow records the creation and maintains the delegable Owner Email and Reviewer Email shadow columns."
+
+        # ------------------------------------------------------------------
+        # Shared scorecard loader. Registry reads LatestReviewApproved out of
+        # colScorecard to evaluate the reviewApproved guard, so it must keep
+        # that collection fresh itself rather than relying on the Dashboard.
+        # ------------------------------------------------------------------
+        - cmpScorecardLoaderR As ScorecardLoader:
+            Properties:
+                X: =-400
+                Y: =-400
+                Width: =1
+                Height: =1
+                Visible: =false
+                Active: =true
+
+        - lblRegistryTruncationNote As label:
+            Properties:
+                X: =228
+                Y: =Parent.Height - 26
+                Width: =740
+                Height: =22
+                Size: =8
+                Color: =nfColorDanger
+                Visible: |-
+                    =varScorecardTruncated || varReviewDataTruncated
+                Text: |-
+                    ="Some registry or review-assignment rows could not be loaded, so the owner list and the review sign-off check below may be incomplete. Raise the app's data row limit (Settings > General > Data row limit)."

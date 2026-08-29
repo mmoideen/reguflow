@@ -1,0 +1,68 @@
+{
+  "type": "AdaptiveCard",
+  "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+  "version": "1.4",
+  "speak": "A ReguFlow document has breached its escalation threshold.",
+  "body": [
+    {
+      "type": "Container",
+      "style": "attention",
+      "bleed": true,
+      "items": [
+        {
+          "type": "TextBlock",
+          "text": "Escalation - tier 2",
+          "weight": "Bolder",
+          "size": "Medium",
+          "wrap": true
+        },
+        {
+          "type": "TextBlock",
+          "text": "Overdue regulatory submission document",
+          "isSubtle": true,
+          "spacing": "None",
+          "wrap": true
+        }
+      ]
+    },
+    {
+      "type": "TextBlock",
+      "text": "**REG-2026-0001** - Clinical Overview",
+      "size": "Medium",
+      "weight": "Bolder",
+      "wrap": true,
+      "spacing": "Medium"
+    },
+    {
+      "type": "FactSet",
+      "facts": [
+        { "title": "Owner", "value": "jane.doe@contoso.com" },
+        { "title": "eCTD module", "value": "Module 2" },
+        { "title": "Due date", "value": "2026-08-24" },
+        { "title": "Overdue by", "value": "96 hours" },
+        { "title": "Escalation tier", "value": "2 - DirectorEscalation" },
+        { "title": "Raised at", "value": "2026-08-28T12:00:00Z" }
+      ]
+    },
+    {
+      "type": "TextBlock",
+      "text": "Tier 2 is reached at 48 hours overdue and notifies the Regulatory Director and the Regulatory Affairs channel. Tier 3 is reached at 168 hours and additionally emails the owner's manager.",
+      "wrap": true,
+      "isSubtle": true,
+      "size": "Small",
+      "spacing": "Medium"
+    }
+  ],
+  "actions": [
+    {
+      "type": "Action.OpenUrl",
+      "title": "Open document",
+      "url": "https://contoso.sharepoint.com/sites/ReguFlow/eCTDDocuments/REG-2026-0001.docx"
+    },
+    {
+      "type": "Action.OpenUrl",
+      "title": "Open ReguFlow registry",
+      "url": "https://apps.powerapps.com/play/e/default-contoso/a/reguflow-registry"
+    }
+  ]
+}

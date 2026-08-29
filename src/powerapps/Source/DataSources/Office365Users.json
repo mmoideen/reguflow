@@ -1,0 +1,16 @@
+{
+  "$comment": "Office 365 Users connector data source. Used by Admin.fx.yaml (Office365Users.ManagerV2, PRD 5.1 'GetManager(V2) - Manager lookup for escalation') to show the owner's manager on tier 3 escalation previews. Standard tier, no premium licence required.",
+  "ContractVersion": "2.0.0",
+  "DataSources": [
+    {
+      "Type": "OpenApiConnector",
+      "Name": "Office365Users",
+      "ServiceKind": "Office365Users",
+      "ApiId": "/providers/microsoft.powerapps/apis/shared_office365users",
+      "ApiTier": "Standard",
+      "OperationsUsed": [
+        "ManagerV2"
+      ]
+    }
+  ]
+}
